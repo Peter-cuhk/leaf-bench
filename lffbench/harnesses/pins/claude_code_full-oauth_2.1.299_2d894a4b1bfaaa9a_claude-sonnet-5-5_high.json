@@ -1,0 +1,15 @@
+{
+ "key": "claude_code_full-oauth|2.1.299|2d894a4b1bfaaa9a|claude-sonnet-5-5|high",
+ "fingerprint_sha256": "a8c04b0dca902885e52e7e5680c1cf8b782469e79c518f83b72249342285bfb0",
+ "written": "2026-10-21 05:19:29",
+ "summary": {
+  "system_chars": 5629,
+  "tools": [
+   "mcp__lff__robot",
+   "mcp__lff__shell",
+   "mcp__lff__view_images"
+  ],
+  "effort_in_request": "high",
+  "model_in_request": "claude-sonnet-5-5"
+ }
+}

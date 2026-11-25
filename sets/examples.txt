@@ -1,0 +1,4 @@
+# Extra instances, outside the 120 evaluation instances of leaf40.txt (same format; pass with --tasks).
+# l7_key_turn:3000 opens counterclockwise: a clockwise turn hits the stop and a counterclockwise turn opens the lock.
+# This is the instance shown in the introduction figure.
+l7_key_turn:3000

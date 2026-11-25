@@ -1,0 +1,38 @@
+# VLA / WAM evaluation: the held-out instance (third evaluation seed) of each of the 34 single-cause tasks; none of
+# these instances is in the training data. The paper's Table 1 reports the 31 L2-L5 instances: an L1 task's hidden
+# offset is applied inside the agents' move_eef command, which direct 20 Hz actions bypass (vla_eval.py report
+# prints the numbers without L1 separately).
+l1_bias_place:3003
+l1_height_bias:3002
+l1_yaw_bias:3002
+l2_turntable_restore:3002
+l2_knock_restore:3002
+l2_restore_layout:3002
+l6_swap_interrupt:3002
+l6_sequence_resume:3003
+l6_count_into_box:3004
+lh_lid_box:3003
+lh_bridge:3004
+lh_bystander:3002
+lh_nudge_row:3003
+l3_wall_flush:3002
+l7_key_turn:3005
+l3_too_wide_push:3002
+l3_card_edge:3002
+l3_under_table_tool:3002
+l4_fit_container:3002
+lh_false_bottom_lid:3003
+lh_clear_cover:3003
+l4_nest_order:3004
+l7_offcenter_push:3002
+l5_slide_to_target:3003
+l5_tablecloth_pull:3002
+l3_card_shelf:3007
+l5_loaded_beam:3002
+l5_slippery_lift:3002
+lh_tray_delivery:3003
+lh_balance_board:3003
+lh_tidy_stack:3003
+lh_wobbly_table:3004
+lh_shelf_droop:3003
+lh_drawer_cabinet:3003

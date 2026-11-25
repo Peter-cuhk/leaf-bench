@@ -1,0 +1,799 @@
+diff --git a/opendm/dataset/lff.py b/opendm/dataset/lff.py
+new file mode 100644
+index 0000000..2446b64
+--- /dev/null
++++ b/opendm/dataset/lff.py
+@@ -0,0 +1,32 @@
++"""LFF Bench (LIBERO-like single-arm Franka, OSC delta-EEF actions) dataset registration.
++
++Built by data_tools/convert_lff_to_dm05.py (shipped with this adapter) from the benchmark's LeRobot replay dataset
++(training instances, successful attempts; held-out instances are not used). Set LFF_DM05_DATA to the converted
++dataset root (the directory holding jsonl/ and images/).
++- images_1: agentview ("image"), main view and history source; images_2: wrist. 256x256 JPEG q95, upright.
++- state (8): eef xyz, eef axis-angle (3), finger qpos left/right (not fed to the model: add_state=False, as LIBERO).
++- action (7): OSC delta xyz, delta axis-angle (both in [-1, 1]), gripper -1 open / +1 close (LIBERO convention).
++"""
++
++import os
++
++from opendm.constants.robot import RobotStateDesc, RobotType
++from opendm.dataset.register import register_dataset
++
++LFF_ROOT = os.environ.get("LFF_DM05_DATA", "./data/lffbench_dm05")
++LFF_8D_STATE_DESC = [RobotStateDesc.EEF] * 6 + [RobotStateDesc.GRIPPER] * 2
++
++register_dataset(
++    {
++        "v15_34tasks": {
++            "jsonl_dir": f"{LFF_ROOT}/jsonl",
++            "image_dir": f"{LFF_ROOT}/images",
++            "image_keys": ["images_1", "images_2"],
++            "image_prompts": ["Head", "Left wrist"],
++            "robot_type": RobotType.FRANKA,
++            "state_desc": LFF_8D_STATE_DESC,
++            "fps": 20,
++        },
++    },
++    prefix="lff",
++)
+diff --git a/opendm/exp/dm05_exp.py b/opendm/exp/dm05_exp.py
+index cb87c4b..2c60fc1 100644
+--- a/opendm/exp/dm05_exp.py
++++ b/opendm/exp/dm05_exp.py
+@@ -96,6 +96,8 @@ class DM05ModelConfig(Config):
+     ae_gradient_checkpointing: bool = field(default=True)
+     align_action_rope_to_language: bool = field(default=False)
+     sync_vlm_config_dtype_to_load_dtype: bool = field(default=False)
++    # LFF opt-in: history frames through the vision tower without gradients (see dm05_arch).
++    history_vision_no_grad: bool = field(default=False)
+     lora_config: DM05LoraConfig = field(default_factory=DM05LoraConfig)
+ 
+     def _config_overrides(self) -> dict:
+@@ -212,6 +214,9 @@ class DM05ModelConfig(Config):
+         )
+         if self.freeze_vlm_embedding:
+             dm05_model.freeze_vlm_embedding()
++        dm05_model.history_vision_no_grad = bool(self.history_vision_no_grad)
++        if self.history_vision_no_grad:
++            logger.info("History frames are encoded without gradients (history_vision_no_grad=True)")
+ 
+     def _apply_full_model_runtime_optimizations(
+         self, model: DM05ForConditionalGeneration
+diff --git a/opendm/model/dm05/dm05_arch.py b/opendm/model/dm05/dm05_arch.py
+index 19cf7db..d600330 100644
+--- a/opendm/model/dm05/dm05_arch.py
++++ b/opendm/model/dm05/dm05_arch.py
+@@ -1,5 +1,6 @@
+ """DM05 model architecture built on a Gemma3 VLM and Action Expert."""
+ 
++import contextlib
+ import logging
+ import math
+ import threading
+@@ -1621,9 +1622,18 @@ class DM05ForConditionalGeneration(DMPreTrainedModel):
+                     device=inputs_embeds.device,
+                     dtype=next(vlm_model.vision_tower.parameters()).dtype,
+                 )
+-                image_features = vlm_model.get_image_features(
+-                    pixels, return_dict=True
+-                ).pooler_output
++                # LFF opt-in (default False = upstream): encode history frames without autograd, so the
++                # vision tower + projector get gradients from the current views only; history features enter
++                # the LLM as constants (forward values unchanged).
++                history_ctx = (
++                    torch.no_grad()
++                    if getattr(self, "history_vision_no_grad", False) and torch.is_grad_enabled()
++                    else contextlib.nullcontext()
++                )
++                with history_ctx:
++                    image_features = vlm_model.get_image_features(
++                        pixels, return_dict=True
++                    ).pooler_output
+ 
+                 spatial = int(image_features.shape[1] ** 0.5)
+                 hidden = image_features.shape[-1]
+diff --git a/opendm/trainer/trainer.py b/opendm/trainer/trainer.py
+index ade0fd4..b4a8188 100644
+--- a/opendm/trainer/trainer.py
++++ b/opendm/trainer/trainer.py
+@@ -1,3 +1,5 @@
++import json
++import math
+ import os
+ import shutil
+ from typing import Any
+@@ -6,7 +8,7 @@ import torch
+ import transformers
+ from loguru import logger
+ from torch.utils.data import ConcatDataset
+-from transformers import Trainer, TrainingArguments
++from transformers import Trainer, TrainerCallback, TrainingArguments
+ 
+ from opendm.constants.precision import (
+     FP32_MIXED_PRECISION_POLICY,
+@@ -26,6 +28,12 @@ class DMTrainer(Trainer):
+         training_args = self._link_exp_config()
+         super().__init__(*args, args=training_args, **kwargs)
+         self.loss_cache = {}
++        tc = self.exp_config.trainer_config
++        forced = sorted(set(getattr(tc, "save_at_steps", None) or [])
++                        | set(getattr(tc, "export_at_steps", None) or []))
++        if forced:
++            self.add_callback(_SaveAtStepsCallback(forced))
++            logger.info(f"Extra checkpoint saves at steps {forced}")
+ 
+     def _get_train_sampler(self, dataset=None):
+         """Use dataset-first weighted sampling for concatenated datasets."""
+@@ -43,7 +51,56 @@ class DMTrainer(Trainer):
+             )
+         return super()._get_train_sampler(dataset)
+ 
+-    def _prepare_for_training(self, *args, **kwargs):
++    def _prepare_for_training(self, max_steps, train_dataloader, resume_from_checkpoint):
++        out = self._prepare_for_training_upstream(max_steps, train_dataloader, resume_from_checkpoint)
++        init = getattr(self.exp_config.trainer_config, "init_from_checkpoint", None)
++        if init and resume_from_checkpoint is None:
++            self._warm_start_from(init)
++        return out
++
++    def _warm_start_from(self, init_dir: str) -> None:
++        """LFF opt-in: start a NEW run (global step 0, own LR schedule) from another run's checkpoint.
++
++        Weights: HF's FSDP-aware loader (FULL_STATE_DICT pytorch_model_fsdp.bin, exact fp32 master weights; works for
++        any world size). Optimizer (init_optimizer_from_checkpoint): accelerate's load_fsdp_optimizer, i.e.
++        FSDP.optim_state_dict_to_load on the full optimizer state, which re-shards it to the current world size.
++        Scheduler, RNG and data position are NOT restored (fresh sampler, see playground docs).
++        """
++        tc = self.exp_config.trainer_config
++        logger.info(f"Warm start: loading model weights from {init_dir}")
++        if self.is_fsdp_enabled:
++            self._load_from_checkpoint(init_dir, self.model_wrapped)
++        else:  # single device (smoke tests): HF refuses FSDP checkpoints without FSDP; load model.safetensors
++            from safetensors.torch import load_file
++
++            sd = load_file(os.path.join(init_dir, "model.safetensors"), device="cpu")
++            res = self.model.load_state_dict(sd, strict=False)
++            del sd
++            logger.info(f"Warm start (no FSDP): missing={len(res.missing_keys)} unexpected={len(res.unexpected_keys)}"
++                        f" {res.missing_keys[:5]} {res.unexpected_keys[:5]}")
++            if res.missing_keys or res.unexpected_keys:
++                raise RuntimeError("warm start state dict does not match the model")
++        if getattr(tc, "init_optimizer_from_checkpoint", False):
++            if not self.is_fsdp_enabled:
++                raise RuntimeError("init_optimizer_from_checkpoint needs FSDP (the state is an FSDP full osd)")
++            from accelerate.utils import load_fsdp_optimizer
++            from transformers.integrations.fsdp import get_fsdp_ckpt_kwargs
++
++            logger.info(f"Warm start: loading + re-sharding optimizer state from {init_dir}")
++            load_fsdp_optimizer(
++                self.accelerator.state.fsdp_plugin,
++                self.accelerator,
++                self.optimizer,
++                self.model,
++                init_dir,
++                **get_fsdp_ckpt_kwargs(),
++            )
++            # load_state_dict restored the old run's lr into the param groups; use the new schedule's value.
++            for group, lr in zip(self.optimizer.param_groups, self.lr_scheduler.get_last_lr(), strict=True):
++                group["lr"] = lr
++        logger.info("Warm start done")
++
++    def _prepare_for_training_upstream(self, *args, **kwargs):
+         if not getattr(self.exp_config, "use_lora", False):
+             return super()._prepare_for_training(*args, **kwargs)
+ 
+@@ -66,6 +123,22 @@ class DMTrainer(Trainer):
+         super().create_accelerator_and_postprocess()
+         self._configure_fsdp_precision()
+         self._configure_fsdp_auto_wrap()
++        self._configure_fsdp_hybrid_root_policy()
++
++    @staticmethod
++    def _root_only_wrap_policy(module, recurse, nonwrapped_numel) -> bool:
++        return bool(recurse)  # traverse, but wrap nothing below the root (= upstream's single FSDP unit)
++
++    def _configure_fsdp_hybrid_root_policy(self) -> None:
++        """LFF opt-in: torch FSDP refuses HYBRID_* without an auto-wrap policy (it then wants an explicit process
++        group / device mesh, which accelerate's FSDP1 path cannot pass). A root-only policy keeps upstream's single
++        FSDP unit and lets torch build the intra-node shard / inter-node replicate groups itself."""
++        mode = str(getattr(self.exp_config.trainer_config, "fsdp_mode", "shard_grad_op"))
++        fsdp_plugin = getattr(self.accelerator.state, "fsdp_plugin", None)
++        if fsdp_plugin is None or not mode.startswith("hybrid") or fsdp_plugin.auto_wrap_policy is not None:
++            return
++        fsdp_plugin.auto_wrap_policy = self._root_only_wrap_policy
++        logger.info(f"FSDP {mode}: root-only auto-wrap policy (single FSDP unit, torch-built hybrid groups)")
+ 
+     @classmethod
+     def _fsdp_auto_wrap_policy(
+@@ -143,6 +216,95 @@ class DMTrainer(Trainer):
+ 
+         return self.optimizer
+ 
++    def _bridge_start_ratio(self) -> float:
++        tc = self.exp_config.trainer_config
++        explicit = getattr(tc, "lr_cont_bridge_start_ratio", None)
++        if explicit is not None:
++            return float(explicit)
++        init = getattr(tc, "init_from_checkpoint", None)
++        if not init or not getattr(tc, "init_optimizer_from_checkpoint", False):
++            return 0.0  # fresh optimizer moments: ramp up from 0
++        with open(os.path.join(init, "trainer_state.json")) as f:
++            hist = json.load(f)["log_history"]
++        last_lr = [h["learning_rate"] for h in hist if "learning_rate" in h][-1]
++        return float(last_lr) / float(self.args.learning_rate)
++
++    def create_scheduler(self, num_training_steps: int, optimizer=None):
++        """LFF opt-in continuation schedule (lr_cont_total_samples > 0); otherwise upstream.
++
++        Target = cosine-with-min-lr defined over SAMPLES of the whole multi-run training: linear warmup over
++        lr_cont_warmup_samples, cosine to min_lr_rate at lr_cont_total_samples; this run's step k sits at
++        samples = lr_cont_samples_offset + k * global_batch. During the first lr_cont_bridge_steps the factor is
++        interpolated linearly from the bridge start ratio (the previous run's last lr when its optimizer state is
++        loaded, else 0) to the target, so the lr is continuous at the hand-over.
++        """
++        tc = self.exp_config.trainer_config
++        total = int(getattr(tc, "lr_cont_total_samples", 0) or 0)
++        if total <= 0:
++            return super().create_scheduler(num_training_steps, optimizer)
++        if self.lr_scheduler is None:
++            opt = optimizer if optimizer is not None else self.optimizer
++            gb = (self.args.per_device_train_batch_size * self.args.gradient_accumulation_steps
++                  * self.args.world_size)
++            off = int(tc.lr_cont_samples_offset)
++            wu = int(tc.lr_cont_warmup_samples)
++            minr = float((self.args.lr_scheduler_kwargs or {}).get("min_lr_rate", 0.0))
++            bridge = int(getattr(tc, "lr_cont_bridge_steps", 0) or 0)
++            start = self._bridge_start_ratio()
++
++            def target(step):
++                s = off + step * gb
++                if s < wu:
++                    return s / max(wu, 1)
++                p = min(1.0, (s - wu) / max(total - wu, 1))
++                return minr + (1.0 - minr) * 0.5 * (1.0 + math.cos(math.pi * p))
++
++            def factor(step):
++                t = target(step)
++                if bridge > 0 and step < bridge:
++                    w = step / bridge
++                    return (1.0 - w) * start + w * t
++                return t
++
++            self.lr_scheduler = torch.optim.lr_scheduler.LambdaLR(opt, factor)
++            self._created_lr_scheduler = True
++            logger.info(
++                f"Continuation LR schedule: global_batch={gb} samples_offset={off} warmup_samples={wu} "
++                f"total_samples={total} min_lr_rate={minr} bridge_steps={bridge} start_ratio={start:.4f} "
++                f"-> factor(0)={factor(0):.4f} factor({bridge})={factor(bridge):.4f} "
++                f"factor({num_training_steps})={factor(num_training_steps):.4f}"
++            )
++        return self.lr_scheduler
++
++    def _export_weights(self, checkpoint_dir: str) -> None:
++        """LFF opt-in: weights-only bf16 copy of a checkpoint for evaluation (rank 0, from model.safetensors)."""
++        from safetensors.torch import load_file, save_file
++
++        tc = self.exp_config.trainer_config
++        step = self.state.global_step
++        gb = self.args.per_device_train_batch_size * self.args.gradient_accumulation_steps * self.args.world_size
++        samples = int(getattr(tc, "lr_cont_samples_offset", 0) or 0) + step * gb
++        n_ds = len(self.train_dataset)
++        out = os.path.join(self.args.output_dir, "exports", f"step-{step}")
++        tmp = out + ".partial"
++        os.makedirs(tmp, exist_ok=True)
++        sd = load_file(os.path.join(checkpoint_dir, "model.safetensors"))
++        sd = {k: (v.to(torch.bfloat16) if v.is_floating_point() else v) for k, v in sd.items()}
++        save_file(sd, os.path.join(tmp, "model.safetensors"), metadata={"format": "pt"})
++        del sd
++        for name in os.listdir(checkpoint_dir):
++            src = os.path.join(checkpoint_dir, name)
++            if os.path.isfile(src) and (name.endswith((".json", ".jinja")) and name != "trainer_state.json"):
++                shutil.copyfile(src, os.path.join(tmp, name))
++        with open(os.path.join(tmp, "export_meta.json"), "w") as f:
++            json.dump({"step": step, "global_batch": gb, "samples_seen_total": samples,
++                       "epochs_total": samples / n_ds, "dataset_samples": n_ds,
++                       "source_checkpoint": checkpoint_dir, "dtype": "bfloat16"}, f, indent=1)
++        if os.path.exists(out):
++            shutil.rmtree(out)
++        os.replace(tmp, out)
++        logger.info(f"Exported bf16 weights to {out} ({samples / n_ds:.3f} epochs)")
++
+     def _save_checkpoint(self, model, trial, metrics=None) -> None:
+         logger.info(f"Saving checkpoint at step {self.state.global_step}")
+         super()._save_checkpoint(model, trial)
+@@ -159,6 +321,10 @@ class DMTrainer(Trainer):
+                 norm_stats_path,
+                 os.path.join(checkpoint_dir, "norm_stats.json"),
+             )
++            if self.state.global_step in set(
++                getattr(self.exp_config.trainer_config, "export_at_steps", None) or []
++            ):
++                self._export_weights(checkpoint_dir)
+         return  # Checkpoint saved successfully.
+ 
+     def _link_exp_config(self) -> TrainingArguments:
+@@ -226,8 +392,13 @@ class DMTrainer(Trainer):
+             linked_args["report_to"] = []
+ 
+         world_size = int(os.environ["WORLD_SIZE"])
+-        if self.exp_config.trainer_config.fsdp1 and world_size > 1:
+-            linked_args["fsdp"] = "shard_grad_op"
++        # LFF smoke-test hook (default off): OPENDM_FORCE_FSDP=1 enables the FSDP path on a single process so the
++        # FSDP wrap / MuonAdamW shard plans / FSDP checkpointing can be exercised on one device.
++        force_fsdp = os.environ.get("OPENDM_FORCE_FSDP", "0") == "1"
++        if self.exp_config.trainer_config.fsdp1 and (world_size > 1 or force_fsdp):
++            # LFF opt-in fsdp_mode (default upstream "shard_grad_op"); "hybrid_shard_zero2" shards grads/optimizer
++            # within a node and replicates across nodes (only the gradient all-reduce crosses pods).
++            linked_args["fsdp"] = getattr(self.exp_config.trainer_config, "fsdp_mode", "shard_grad_op")
+             linked_args["fsdp_config"] = {
+                 "backward_prefetch": "BACKWARD_PRE",
+                 "use_orig_params": True,
+@@ -284,3 +455,15 @@ def safe_save_model_for_hf_trainer(trainer: Trainer, output_dir: str) -> None:
+         cpu_state_dict = {key: value.cpu() for key, value in state_dict.items()}
+         del state_dict
+         trainer._save(output_dir, state_dict=cpu_state_dict)  # noqa
++
++
++class _SaveAtStepsCallback(TrainerCallback):
++    """LFF opt-in: force a checkpoint save at the listed global steps (in addition to save_steps)."""
++
++    def __init__(self, steps):
++        self.steps = set(int(x) for x in steps)
++
++    def on_step_end(self, args, state, control, **kwargs):
++        if state.global_step in self.steps:
++            control.should_save = True
++        return control
+diff --git a/playground/dm05_mem_lff.py b/playground/dm05_mem_lff.py
+new file mode 100644
+index 0000000..771ec15
+--- /dev/null
++++ b/playground/dm05_mem_lff.py
+@@ -0,0 +1,213 @@
++"""DM05-MEM fine-tune on LFF Bench (single-arm Franka, OSC delta-EEF actions, 20 fps).
++
++= playground/dm05_libero.py for everything about actions/state (absolute action mode, i.e. the dataset's delta-EEF
++  actions are the targets as is; no state in the prompt; chunk 10; quantile normalization with clipping;
++  no image augmentation; robot_type Franka; muon_adamw)
+++ the MEM history path of playground/dm05_mem_sft_robodojo_cover_blocks.py / dm05_mem_sft_demo.py
++  (LoadHistory on images_1 = agentview, HISTORY_SLOTS slots at 1 FPS, i.e. frame t - 20*k for k = 32..1 at 20 fps;
++  slots before the episode start are empty <unused1> pads; ChatTokenization(is_history=True)).
++
++Base checkpoint: Dexmal/DM05-MEM (32-slot history), path from DM05_MEM_CHECKPOINT. Data: lff_v15_34tasks
++(opendm/dataset/lff.py, root from LFF_DM05_DATA). Run dir: $DM05_MEM_LFF_OUTPUT/dm05_mem_lff (default user_checkpoints/).
++Normalization stats are precomputed (data_tools/compute_norm_stats.py) and passed with
++--data-config.norm-stats-root <dir containing norm_stats.json>, so no rank computes them at job start.
++"""
++
++import os
++from dataclasses import dataclass, field
++from typing import Literal
++
++import tyro
++
++from opendm.constants.robot import ActionMode, RobotType
++from opendm.data.augmentations import NoAugmentationPipeline
++from opendm.data.collator import TrainingCollator
++from opendm.data.dataset import JsonlDataset
++from opendm.data.transforms import (
++    ChatTokenization,
++    LoadHistory,
++    LoadImages,
++    Normalize,
++    PadAction,
++    Pipeline,
++    PixelTransform,
++)
++from opendm.dataset.lff import LFF_8D_STATE_DESC
++from opendm.exp.dm05_exp import (
++    DM05DataConfig as _DM05DataConfig,
++)
++from opendm.exp.dm05_exp import (
++    DM05Exp as _DM05Exp,
++)
++from opendm.exp.dm05_exp import (
++    DM05InferenceConfig as _DM05InferenceConfig,
++)
++from opendm.exp.dm05_exp import (
++    DM05ModelConfig as _DM05ModelConfig,
++)
++from opendm.exp.dm05_exp import (
++    DM05OptimizerConfig as _DM05OptimizerConfig,
++)
++from opendm.exp.dm05_exp import (
++    DM05TrainerConfig as _DM05TrainerConfig,
++)
++
++DEFAULT_CKPT = os.environ.get("DM05_MEM_CHECKPOINT", "./checkpoints/DM05-MEM")
++HISTORY_SLOTS = 32
++# Prefix = text (~60-190 tokens incl. the longest LFF prompt) + 32 x 16 history tokens + 2 x 256 image tokens.
++# The collator pads every sample to model_max_length, so keep it tight (measured maximum prefix: 1,231 tokens).
++MODEL_MAX_LENGTH = 1280
++
++
++@dataclass
++class DM05DataConfig(_DM05DataConfig):
++    dataset_name: str = field(default="lff_v15_34tasks")
++    action_mode: ActionMode = field(default=ActionMode.ABSOLUTE)
++    add_state: bool = field(default=False)
++    is_history: bool = field(default=True)
++    history_slots: int = field(default=HISTORY_SLOTS)
++
++    def build_dataset(
++        self,
++        processor,
++        action_horizon: int,
++        tokenizer_max_length: int = MODEL_MAX_LENGTH,
++    ) -> tuple:
++        dataset_info = self._dataset_info()
++        image_keys = dataset_info["image_keys"]
++        image_prompts = dataset_info["image_prompts"]
++        pipeline = Pipeline(
++            [
++                self._action_transform(action_horizon),
++                LoadImages(image_keys=image_keys, image_dir=dataset_info["image_dir"]),
++                LoadHistory(
++                    image_key=image_keys[0],
++                    image_dir=dataset_info["image_dir"],
++                    max_history_images=self.history_slots,
++                ),
++                PixelTransform(
++                    transform_pipeline=NoAugmentationPipeline(),
++                ),
++                Normalize(
++                    norm_stats_path=str(self.norm_stats_path(action_horizon)),
++                    norm_keys=["state", "action"],
++                    use_quantiles=True,
++                ),
++                ChatTokenization(
++                    processor=processor,
++                    n_bins=self.n_bins,
++                    max_length=tokenizer_max_length,
++                    image_prompts=image_prompts,
++                    add_state=self.add_state,
++                    is_history=True,
++                    max_history_images=self.history_slots,
++                ),
++                PadAction(32),
++            ]
++        )
++        dataset = JsonlDataset(
++            jsonl_dir=dataset_info["jsonl_dir"],
++            transforms=pipeline,
++            dataset_name=self.dataset_name,
++            dataset_meta=self._dataset_meta(dataset_info),
++        )
++        collator = TrainingCollator(
++            pad_token_id=processor.tokenizer.pad_token_id,
++            max_length=tokenizer_max_length,
++        )
++        return dataset, collator
++
++
++@dataclass
++class DM05ModelConfig(_DM05ModelConfig):
++    model_name_or_path: str | None = field(default=DEFAULT_CKPT)
++    chunk_size: int = field(default=10)
++    # DM05-MEM runtime profile: llm/action sdpa, vision flash_attention_2 (flex_attention would need Triton JIT compilation).
++    llm_attn_implementation: Literal["auto", "eager", "sdpa", "flex_attention"] = field(
++        default="sdpa"
++    )
++    vision_attn_implementation: Literal[
++        "auto", "eager", "sdpa", "flash_attention_2"
++    ] = field(default="flash_attention_2")
++    action_attn_implementation: Literal["auto", "eager", "sdpa", "flex_attention"] = (
++        field(default="sdpa")
++    )
++    liger_kernel: bool = field(default=False)
++    vlm_gradient_checkpointing: bool = field(default=True)
++    ae_gradient_checkpointing: bool = field(default=True)
++
++
++@dataclass
++class DM05OptimizerConfig(_DM05OptimizerConfig):
++    optim: Literal["adamw", "muon_adamw"] = field(default="muon_adamw")
++    base_lr: float = field(default=2.5e-5)
++    warmup_steps: int = field(default=1000)
++
++
++@dataclass
++class DM05TrainerConfig(_DM05TrainerConfig):
++    output_dir: str = field(
++        default=f"{os.environ.get('DM05_MEM_LFF_OUTPUT', 'user_checkpoints')}/{os.path.basename(__file__)[:-3]}"
++    )
++    fsdp1: bool | None = field(default=True)
++    per_device_train_batch_size: int = field(default=8)
++    gradient_accumulation_steps: int = field(default=1)
++    num_train_steps: int = field(default=30000)
++    save_steps: int = field(default=5000)
++    save_total_limit: int = field(default=3)
++    save_only_model: bool = field(default=False)
++    model_max_length: int = field(default=MODEL_MAX_LENGTH)
++    dataloader_num_workers: int = field(default=8)
++    dataloader_prefetch_factor: int = field(default=4)
++    logging_steps: int = field(default=10)
++    wandb_project: str | None = field(default="")
++    # ---- LFF opt-in extensions (defaults = upstream behaviour; implemented in opendm/trainer/trainer.py) ----
++    seed: int = field(default=42)
++    # FSDP1 sharding: "shard_grad_op" (upstream) or "hybrid_shard_zero2" (shard within a pod, replicate across pods).
++    fsdp_mode: str = field(default="shard_grad_op")
++    # Warm start a NEW run from another run's checkpoint dir (weights; + optimizer state, re-sharded, if set).
++    # Ignored when this run's output_dir already has checkpoint-* (then it resumes itself, upstream behaviour).
++    init_from_checkpoint: str | None = field(default=None)
++    init_optimizer_from_checkpoint: bool = field(default=True)
++    # Continuation LR schedule over samples (enabled when lr_cont_total_samples > 0), see DMTrainer.create_scheduler.
++    lr_cont_total_samples: int = field(default=0)
++    lr_cont_samples_offset: int = field(default=0)
++    lr_cont_warmup_samples: int = field(default=0)
++    lr_cont_bridge_steps: int = field(default=0)
++    lr_cont_bridge_start_ratio: float | None = field(default=None)
++    # Extra full checkpoint saves at these steps; at export_at_steps also a bf16 weights-only copy in exports/.
++    save_at_steps: list[int] = field(default_factory=list)
++    export_at_steps: list[int] = field(default_factory=list)
++
++
++@dataclass
++class DM05InferenceConfig(_DM05InferenceConfig):
++    output_action_dim: int = field(default=7)
++    image_prompts: list[str] = field(default_factory=lambda: ["Head", "Left wrist"])
++    max_history_images: int = field(default=HISTORY_SLOTS)
++
++    def _request_default_overrides(self) -> dict:
++        return {
++            "default_robot_type": RobotType.FRANKA.value,
++            "default_state_desc": list(LFF_8D_STATE_DESC),
++        }
++
++
++@dataclass
++class DM05Exp(_DM05Exp):
++    use_lora: bool | None = field(default=False)
++    model_config: DM05ModelConfig = field(default_factory=DM05ModelConfig)
++    optimizer_config: DM05OptimizerConfig = field(default_factory=DM05OptimizerConfig)
++    trainer_config: DM05TrainerConfig = field(default_factory=DM05TrainerConfig)
++    data_config: DM05DataConfig = field(default_factory=DM05DataConfig)
++    inference_config: DM05InferenceConfig = field(default_factory=DM05InferenceConfig)
++
++
++if __name__ == "__main__":
++    exp = tyro.cli(DM05Exp)
++    if exp.task == "train":
++        exp.train()
++    elif exp.task == "inference":
++        exp.inference()
++    else:
++        raise ValueError(f"Invalid task: {exp.task}")
+diff --git a/playground/lff_policy_server.py b/playground/lff_policy_server.py
+new file mode 100644
+index 0000000..dea1af5
+--- /dev/null
++++ b/playground/lff_policy_server.py
+@@ -0,0 +1,228 @@
++#!/usr/bin/env python
++"""DM0.5-MEM policy server for LFF Bench's VLA evaluator (the benchmark's ``scripts/vla_eval.py``).
++
++openpi websocket protocol, like the π0.5 / OpenWAM / FastWAM servers: metadata on connect, then one msgpack observation
++per request
++
++  {"observation/image", "observation/wrist_image": (256,256,3) uint8 upright, "observation/state": (8,),
++   "prompt": str, "lff/attempt_step": int}
++
++-> {"actions": (10, 7) float32} in LFF's convention (OSC delta in [-1, 1], gripper -1 open / +1 close, passed through).
++
++The evaluator must run with ``--send-step --replan 10``: ``lff/attempt_step`` is the control step since the attempt
++began (0 on its first request). The server keeps a per-attempt buffer of agentview frames keyed by that step and clears
++it when the step returns to 0 (or goes backwards), because training episodes are single attempts.
++
++Model side reuses OpenDM's own inference path in-process (``DM05InferenceConfig._prepare_model_input`` +
++``_predict``: Gemma3 processor, quantile (de)normalization from the checkpoint's norm_stats.json, 10 diffusion steps)
++with the training conventions of ``playground/dm05_mem_lff.py`` / ``opendm/dataset/lff.py``:
++  - images_1 = agentview, images_2 = wrist, upright;
++  - both current and history frames go through the same JPEG round trip as the training data (quality 95,
++    subsampling 0; data_tools/convert_lff_to_dm05.py), so the model sees the same compression it was trained on;
++  - history = agentview frames at t-20k, k = 32..1, that exist in this attempt (oldest first, at most 32) — 1 FPS at
++    20 Hz, exactly the training slots; replan must divide 20 so those frames were observed;
++  - one trailing "." stripped from the prompt (OpenDM renders "Task: {prompt}.");
++  - state is sent (required by the API) but not fed to the model (add_state=False, as in training).
++
++Outcome conditioning (opt-in, default off = unchanged behaviour): ``--outcome-tag success`` serves a model trained on
++success + failure attempts whose prompts carry an outcome tag (training prompt field
++"<instruction without trailing '.'>.\nOutcome: success|failure"). The model text becomes
++strip(prompt) + ".\nOutcome: success"  (OpenDM then renders "Task: <instruction>.\nOutcome: success."), exactly the
++training format of that data.
++
++History ablations (opt-in, default off): ``--no-history`` sends no history frames; ``--history-current`` keeps the
++normal number of history slots but fills each with the current agentview frame.
++
++  python playground/lff_policy_server.py --ckpt <checkpoint or export dir> --host 0.0.0.0 --port 18000
++"""
++
++from __future__ import annotations
++
++import argparse
++import asyncio
++import importlib.util
++import io
++import logging
++import sys
++import time
++import traceback
++from pathlib import Path
++
++import msgpack
++import numpy as np
++from PIL import Image
++
++CODE_ROOT = Path(__file__).resolve().parents[1]
++sys.path.insert(0, str(CODE_ROOT))
++logger = logging.getLogger("lff_dm05mem_server")
++
++CONTROL_HZ = 20
++HISTORY_FPS = 1
++HISTORY_STRIDE = CONTROL_HZ // HISTORY_FPS  # 20 control steps between history slots
++JPEG_KW = dict(quality=95, subsampling=0, optimize=False)  # == data_tools/convert_lff_to_dm05.py
++
++
++def _pack(o):
++    if isinstance(o, np.ndarray):
++        return {b"__ndarray__": True, b"data": o.tobytes(), b"dtype": o.dtype.str, b"shape": o.shape}
++    if isinstance(o, np.generic):
++        return {b"__npgeneric__": True, b"data": o.item(), b"dtype": o.dtype.str}
++    return o
++
++
++def _unpack(o):
++    if b"__ndarray__" in o:
++        return np.ndarray(buffer=o[b"data"], dtype=np.dtype(o[b"dtype"]), shape=o[b"shape"])
++    if b"__npgeneric__" in o:
++        return np.dtype(o[b"dtype"]).type(o[b"data"])
++    return o
++
++
++def jpeg_roundtrip(arr: np.ndarray) -> Image.Image:
++    buf = io.BytesIO()
++    Image.fromarray(np.ascontiguousarray(arr, dtype=np.uint8)).save(buf, format="JPEG", **JPEG_KW)
++    buf.seek(0)
++    return Image.open(buf).convert("RGB")
++
++
++def strip_prompt(prompt: str) -> str:
++    prompt = str(prompt)
++    return prompt[:-1] if prompt.endswith(".") else prompt
++
++
++OUTCOME_SEP = "\nOutcome: "  # tag separator of the outcome-conditioned training prompts
++
++
++def model_text(prompt: str, outcome_tag: str | None) -> str:
++    """Prompt as the model saw it in training: one trailing '.' stripped (+ the outcome tag for outcome-conditioned runs)."""
++    if outcome_tag is None:
++        return strip_prompt(prompt)
++    if OUTCOME_SEP.strip() in str(prompt):
++        raise ValueError(f"prompt already carries an outcome tag: {prompt!r}")
++    return f"{strip_prompt(str(prompt).strip())}.{OUTCOME_SEP}{outcome_tag}"
++
++
++def history_steps(t: int, slots: int) -> list[int]:
++    """Training slots for current step t: t-20k for k = slots..1 with t-20k >= 0, oldest first."""
++    return [t - HISTORY_STRIDE * k for k in range(slots, 0, -1) if t - HISTORY_STRIDE * k >= 0]
++
++
++def build_inference(ckpt: str, extra: list[str]):
++    spec = importlib.util.spec_from_file_location("dm05_mem_lff", CODE_ROOT / "playground" / "dm05_mem_lff.py")
++    mod = importlib.util.module_from_spec(spec)
++    sys.modules["dm05_mem_lff"] = mod  # tyro/inspect need the module registered to read class sources
++    spec.loader.exec_module(mod)
++    import tyro
++
++    exp = tyro.cli(mod.DM05Exp, args=["--task", "inference", "--model-config.model-name-or-path", ckpt, *extra])
++    if not exp.data_config.is_history:
++        raise ValueError("dm05_mem_lff must run with is_history=True")
++    exp._initialize_inference_runtime()
++    return exp
++
++
++class LFFMemPolicy:
++    def __init__(self, ckpt: str, extra: list[str], no_history: bool = False, history_current: bool = False,
++                 outcome_tag: str | None = None):
++        self.no_history = bool(no_history)  # ablation: never send history frames (as at the first 20 steps of training episodes)
++        # control: keep the normal number of history slots but fill every one with the current agentview frame, so the
++        # input format matches training while the history carries no information about the past
++        self.history_current = bool(history_current)
++        if self.no_history and self.history_current:
++            raise ValueError("--no-history and --history-current are exclusive")
++        self.outcome_tag = outcome_tag  # None = baseline behaviour (no tag)
++        self.exp = build_inference(ckpt, extra)
++        self.ic = self.exp.inference_config
++        self.slots = int(self.ic.max_history_images)
++        self.metadata = {"policy": "dm05-mem-lff", "checkpoint": ckpt, "chunk_size": int(self.exp.model_config.chunk_size),
++                         "history_slots": self.slots, "history_stride_steps": HISTORY_STRIDE,
++                         "needs": "vla_eval.py --send-step --replan 10", "no_history": self.no_history, "history_current": self.history_current,
++                         "outcome_tag": self.outcome_tag}
++        logger.info("DM05-MEM LFF policy: %s", self.metadata)
++
++    @staticmethod
++    def new_session() -> dict:
++        """Per-connection history state: one evaluator session per websocket connection (a server serves several)."""
++        return {"frames": {}, "last_step": -1, "n_attempts": 0}
++
++    def infer(self, obs: dict, sess: dict) -> np.ndarray:
++        if "lff/attempt_step" not in obs:
++            raise ValueError("observation has no 'lff/attempt_step': run vla_eval.py with --send-step")
++        t = int(obs["lff/attempt_step"])
++        frames = sess["frames"]
++        if t == 0 or t <= sess["last_step"]:  # new attempt
++            frames.clear()
++            sess["n_attempts"] += 1
++        agent = jpeg_roundtrip(obs["observation/image"])
++        wrist = jpeg_roundtrip(obs["observation/wrist_image"])
++        needed = history_steps(t, self.slots)
++        missing = [s for s in needed if s not in frames]
++        if missing:
++            raise RuntimeError(f"history frames {missing[:5]} were never observed: replan must divide {HISTORY_STRIDE}")
++        if self.no_history:
++            history = []
++        elif self.history_current:
++            history = [agent] * len(needed)
++        else:
++            history = [frames[s] for s in needed]
++        frames[t] = agent
++        for s in [s for s in frames if s < t - HISTORY_STRIDE * self.slots]:
++            del frames[s]
++        sess["last_step"] = t
++        data = self.ic._prepare_model_input(
++            text=model_text(obs["prompt"], self.outcome_tag),
++            images=[agent, wrist],
++            states=np.asarray(obs["observation/state"], np.float32).tolist(),
++            robot_type="Franka",
++            history_images=history,
++        )
++        actions = np.asarray(self.ic._predict(data), np.float32)
++        if actions.ndim != 2 or actions.shape[1] < 7:
++            raise RuntimeError(f"expected (chunk, 7) actions, got {actions.shape}")
++        return np.clip(actions[:, :7], -1.0, 1.0)
++
++
++async def serve(policy: LFFMemPolicy, host: str, port: int) -> None:
++    import websockets
++
++    async def loop(ws):
++        sess = policy.new_session()  # history buffer of this connection only
++        async for msg in ws:
++            t0 = time.time()
++            try:
++                actions = policy.infer(msgpack.unpackb(msg, object_hook=_unpack), sess)
++                await ws.send(msgpack.packb({"actions": actions, "server_timing": {"infer_s": time.time() - t0}}, default=_pack))
++            except Exception:
++                logger.exception("request failed")
++                await ws.send(traceback.format_exc())
++
++    async def handler(ws):
++        try:
++            await ws.send(msgpack.packb(policy.metadata, default=_pack))
++            await loop(ws)
++        except websockets.exceptions.ConnectionClosed:
++            pass
++
++    async with websockets.serve(handler, host, port, max_size=None, compression=None, ping_interval=None):
++        print("POLICY READY", policy.metadata, flush=True)
++        await asyncio.Future()
++
++
++def main() -> None:
++    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    ap.add_argument("--ckpt", required=True, help="checkpoint dir (with norm_stats.json)")
++    ap.add_argument("--host", default="127.0.0.1")
++    ap.add_argument("--port", type=int, default=18000)
++    ap.add_argument("--no-history", action="store_true", help="ablation: send no history frames")
++    ap.add_argument("--history-current", action="store_true",
++                    help="control: normal number of history slots, each filled with the current frame")
++    ap.add_argument("--outcome-tag", choices=["success", "failure"], default=None,
++                    help="outcome-conditioned checkpoints only: append '\\nOutcome: <tag>' to the prompt (default: off)")
++    a, extra = ap.parse_known_args()
++    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
++    asyncio.run(serve(LFFMemPolicy(a.ckpt, extra, no_history=a.no_history, history_current=a.history_current,
++                                         outcome_tag=a.outcome_tag), a.host, a.port))
++
++
++if __name__ == "__main__":
++    main()

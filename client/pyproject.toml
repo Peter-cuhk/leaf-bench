@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lffbench-client"
+version = "0.1.0"
+description = "LFF-Bench agent tools (robot / shell / view_images) for agent harnesses, via the episode's tool gateway"
+requires-python = ">=3.8"
+dependencies = []
+
+[tool.setuptools]
+packages = ["lffbench_client"]

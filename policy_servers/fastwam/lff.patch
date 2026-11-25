@@ -1,0 +1,733 @@
+diff --git a/policy/FastWAM/FastWAM/configs/data/lff_2cam.yaml b/policy/FastWAM/FastWAM/configs/data/lff_2cam.yaml
+new file mode 100644
+index 0000000..d1a7991
+--- /dev/null
++++ b/policy/FastWAM/FastWAM/configs/data/lff_2cam.yaml
+@@ -0,0 +1,70 @@
++# LFF Bench replay data (successful attempts of the training instances, 20 fps) for FastWAM.
++# Paths are set by environment variables (defaults are relative to the FastWAM dir, as in the upstream configs):
++#   LFF_FASTWAM_DATA        key-renamed LeRobot v2.1 dataset (data_tools/convert_lff_to_fastwam.py):
++#                           image -> observation.images.image, wrist_image -> observation.images.wrist_image,
++#                           state -> observation.state, actions -> action  (values, videos, episodes, tasks unchanged).
++#   LFF_FASTWAM_NORM_STATS  dataset_stats.json (data_tools/compute_dataset_stats.py); unset = computed by the first run
++#                           (upstream behavior).
++#   LFF_FASTWAM_TEXT_CACHE  umt5 prompt-embedding cache (scripts/precompute_text_embeds.py).
++# Conventions (do not change at eval time):
++#   cameras: agentview + wrist, 256x256, UPRIGHT (not rotated 180 deg like LIBERO); resized to 224 and placed
++#     side by side [agentview | wrist] -> 224x448.
++#   state (8): eef xyz, eef axis-angle (3), finger qpos left/right.
++#   action (7): OSC delta xyz, delta axis-angle (3), gripper  -1 = open, +1 = close  (LFF native, NOT flipped).
++#   normalization: global min/max -> [-1, 1] from dataset_stats.json (same code path as upstream).
++# Same as configs/data/libero_2cam.yaml except dataset_dirs, raw_shape 256, the text cache and the norm stats path.
++train:
++  _target_: fastwam.datasets.lerobot.robot_video_dataset.RobotVideoDataset
++  dataset_dirs:
++    - ${oc.env:LFF_FASTWAM_DATA,./data/lffbench_fastwam}
++  shape_meta:
++    images:
++      - key: image
++        raw_shape: [3, 256, 256]
++        shape: [3, 224, 224]
++      - key: wrist_image
++        raw_shape: [3, 256, 256]
++        shape: [3, 224, 224]
++    action:
++      - key: default
++        raw_shape: 7 # before transform
++        shape: 7 # after transform
++    state:
++      - key: default
++        raw_shape: 8 # before transform
++        shape: 8 # after transform
++  num_frames: 33
++  global_sample_stride: 1
++  action_video_freq_ratio: 4 # 32 action, 9 video frames
++  video_size: [224, 448] # final resize video
++  camera_key: null
++  val_set_proportion: 0.0
++  is_training_set: true
++  skip_padding_as_possible: false
++  concat_multi_camera: "horizontal"
++  pretrained_norm_stats: ${oc.env:LFF_FASTWAM_NORM_STATS,null}
++  processor:
++    _target_: fastwam.datasets.lerobot.processors.fastwam_processor.FastWAMProcessor
++    shape_meta: ${data.train.shape_meta}
++    num_obs_steps: ${data.train.num_frames}
++    num_output_cameras: 2
++    action_output_dim: 7 # eef delta pose (6) + gripper (1)
++    proprio_output_dim: 8 # eef pose (6) + finger qpos (2)
++    delta_action_dim_mask:
++      default: [true, true, true, true, true, true, false] # eef poses are delta, gripper is not
++    action_state_transforms: null
++    use_stepwise_action_norm: False
++    norm_default_mode: min/max
++    norm_exception_mode: null
++    action_state_merger:
++      _target_: fastwam.datasets.lerobot.transforms.action_state_merger.ConcatLeftAlign
++    train_transforms:
++      - _target_: fastwam.datasets.lerobot.transforms.image.ToTensor
++      - _target_: torchvision.transforms.Resize
++        size: [224, 224]
++    val_transforms:
++      - _target_: fastwam.datasets.lerobot.transforms.image.ToTensor
++      - _target_: torchvision.transforms.Resize
++        size: [224, 224]
++  text_embedding_cache_dir: ${oc.env:LFF_FASTWAM_TEXT_CACHE,./data/text_embeds_cache/lffbench}
++  context_len: 128
+diff --git a/policy/FastWAM/FastWAM/configs/task/lff_uncond_2cam224_1e-4.yaml b/policy/FastWAM/FastWAM/configs/task/lff_uncond_2cam224_1e-4.yaml
+new file mode 100644
+index 0000000..37e547e
+--- /dev/null
++++ b/policy/FastWAM/FastWAM/configs/task/lff_uncond_2cam224_1e-4.yaml
+@@ -0,0 +1,36 @@
++# @package _global_
++# LFF Bench = libero_uncond_2cam224_1e-4 with the LFF data config. Global batch 256 = 16 GPUs x 16.
++# 457,583 frames / 256 = 1,788 steps per epoch; 10 epochs = 17,880 steps (computed by the trainer).
++
++defaults:
++  - override /data: lff_2cam
++  - override /model: fastwam
++  - _self_
++
++# dataloading
++batch_size: 16
++num_workers: 8
++
++model:
++  mot_checkpoint_mixed_attn: false
++  # Use the raw Wan2.2 .pth files (Wan2.2_VAE.pth, models_t5_umt5-xxl-enc-bf16.pth) instead of DiffSynth's
++  # converted .safetensors. Same state-dict keys/hashes as the FastWAM model registry.
++  redirect_common_files: false
++  # ActionDiT backbone from scripts/preprocess_action_dit_backbone.py (upstream "Model Preparation").
++  action_dit_pretrained_path: ${oc.env:LFF_FASTWAM_ACTION_DIT,checkpoints/ActionDiT_linear_interp_Wan22_alphascale_1024hdim.pt}
++
++# scheduler
++lr_scheduler_type: "cosine"
++learning_rate: 1e-4
++num_epochs: 10
++max_steps: null
++log_every: 10
++save_every: 2000
++eval_every: 200
++
++# training
++gradient_accumulation_steps: 1
++weight_decay: 1e-2
++resume: null
++# Disk: only the newest full DeepSpeed state (~16 bytes/param) is kept for resume; weights/*.pt are kept at every save.
++keep_last_n_states: 1
+diff --git a/policy/FastWAM/FastWAM/configs/train.yaml b/policy/FastWAM/FastWAM/configs/train.yaml
+index eb1f788..f1f0614 100644
+--- a/policy/FastWAM/FastWAM/configs/train.yaml
++++ b/policy/FastWAM/FastWAM/configs/train.yaml
+@@ -30,6 +30,9 @@ seed: 42
+ max_grad_norm: 1.0
+ weight_decay: 0.0
+ resume: null
++# LFF additions (see trainer.py): keep upstream behavior by default.
++freeze_video_expert: false
++keep_last_n_states: null
+ 
+ # wandb
+ wandb:
+diff --git a/policy/FastWAM/FastWAM/experiments/lff/__init__.py b/policy/FastWAM/FastWAM/experiments/lff/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/policy/FastWAM/FastWAM/experiments/lff/check_preprocess_parity.py b/policy/FastWAM/FastWAM/experiments/lff/check_preprocess_parity.py
+new file mode 100644
+index 0000000..b10a9d7
+--- /dev/null
++++ b/policy/FastWAM/FastWAM/experiments/lff/check_preprocess_parity.py
+@@ -0,0 +1,103 @@
++"""Offline check: the policy server's preprocessing reproduces the training dataloader's model inputs.
++
++For N training windows: the training sample from RobotVideoDataset (run config, run dataset_stats.json) gives
++video[:, 0] (first frame, [3,224,448] in [-1,1]), proprio[0] (normalized state) and context/mask. The server path
++(experiments/lff/preprocess.py) is fed the SOURCE dataset's raw inputs for the same frame -- PyAV-decoded frames of
++the source mp4s, the source parquet state, the task string -- and must produce the same tensors. Also reports how far
++upstream's LIBERO eval resize (`_center_crop_resize`, PIL on uint8) is from the training transform.
++usage: python check_preprocess_parity.py <run_dir> <source_dataset_dir> <out_json> [n]
++"""
++import json
++import sys
++from pathlib import Path
++
++import av
++import numpy as np
++import pyarrow.parquet as pq
++import torch
++from hydra.utils import instantiate
++from PIL import Image
++
++ROOT = Path(__file__).resolve().parents[2]
++sys.path[:0] = [str(ROOT), str(ROOT / "src")]
++from experiments.lff.preprocess import LFFPreprocessor, load_run_cfg  # noqa: E402
++
++run, src, out = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
++n = int(sys.argv[4]) if len(sys.argv) > 4 else 24
++cfg = load_run_cfg(run)
++cfg.data.train.pretrained_norm_stats = str(run / "dataset_stats.json")
++from fastwam.utils import misc  # noqa: E402
++misc.register_work_dir("/tmp/fastwam_parity_workdir")  # the dataset writes a copy of the stats into the work dir
++ds = instantiate(cfg.data.train)
++pre = LFFPreprocessor(cfg, run / "dataset_stats.json")
++ep_from = ds.lerobot_dataset.episode_data_index["from"].numpy()
++ep_to = ds.lerobot_dataset.episode_data_index["to"].numpy()
++tasks = {json.loads(l)["task_index"]: json.loads(l)["task"] for l in open(src / "meta/tasks.jsonl")}
++
++
++def frame_at(path, f):
++    with av.open(str(path)) as c:
++        for i, fr in enumerate(c.decode(video=0)):
++            if i == f:
++                return fr.to_ndarray(format="rgb24")
++    raise IndexError(f)
++
++
++def libero_center_crop_resize(img, w, h):  # copy of experiments/libero/eval_libero_single.py::_center_crop_resize
++    p = Image.fromarray(img)
++    s = max(w / p.size[0], h / p.size[1])
++    r = p.resize((round(p.size[0] * s), round(p.size[1] * s)), resample=Image.BILINEAR)
++    l, t = max((r.size[0] - w) // 2, 0), max((r.size[1] - h) // 2, 0)
++    return np.asarray(r.crop((l, t, l + w, t + h)), dtype=np.uint8)
++
++
++rng = np.random.default_rng(1)
++idx = rng.choice(len(ds), n, replace=False).tolist()
++rows = []
++for i in idx:
++    sample = ds._get(int(i))  # training path, no random fallback
++    ep = int(np.searchsorted(ep_to, i, side="right"))
++    f = int(i - ep_from[ep])
++    tab = pq.read_table(src / f"data/chunk-000/episode_{ep:06d}.parquet").to_pydict()
++    obs = {"observation/image": frame_at(src / f"videos/chunk-000/image/episode_{ep:06d}.mp4", f),
++           "observation/wrist_image": frame_at(src / f"videos/chunk-000/wrist_image/episode_{ep:06d}.mp4", f),
++           "observation/state": np.asarray(tab["state"][f], np.float32),
++           "prompt": tasks[tab["task_index"][f]]}
++    img = pre.image_input(obs)
++    prop = pre.proprio_input(obs["observation/state"])
++    ctx, mask, hit = pre.context_input(obs["prompt"])
++    train_img = sample["video"][:, 0].float()
++    lib = np.concatenate([libero_center_crop_resize(obs["observation/image"], 224, 224),
++                          libero_center_crop_resize(obs["observation/wrist_image"], 224, 224)], axis=1)
++    lib = torch.tensor(lib).permute(2, 0, 1).float() * (2.0 / 255.0) - 1.0
++    rows.append({
++        "idx": int(i), "episode": ep, "frame": f,
++        "image_max_abs": float((img - train_img).abs().max()),
++        "proprio_max_abs": float((prop - sample["proprio"][0].float()).abs().max()),
++        "context_max_abs": float((ctx.float() - sample["context"].float()).abs().max()),
++        "mask_equal": bool(torch.equal(mask, sample["context_mask"])),
++        "prompt_equal": pre.prompt_text(obs["prompt"]) == sample["prompt"],
++        "cache_hit": hit,
++        "libero_resize_max_abs": float((lib - train_img).abs().max()),
++        "libero_resize_mean_abs_in_uint8": float((lib - train_img).abs().mean() * 127.5),
++    })
++    print(rows[-1], flush=True)
++
++# action denormalization: normalized GT chunk of a training window -> server denorm == source actions
++s = ds._get(int(idx[0]))
++ep = int(np.searchsorted(ep_to, idx[0], side="right")); f = int(idx[0] - ep_from[ep])
++tab = pq.read_table(src / f"data/chunk-000/episode_{ep:06d}.parquet").to_pydict()
++L = len(tab["actions"])
++gt = np.asarray(tab["actions"], np.float32)[np.minimum(np.arange(f, f + 32), L - 1)]
++pad = np.arange(f, f + 32) >= L
++den = pre.denormalize_action(s["action"].unsqueeze(0))[0]
++act_err = float(np.abs(den[~pad] - gt[~pad]).max())
++
++summ = {k: max(r[k] for r in rows) for k in ("image_max_abs", "proprio_max_abs", "context_max_abs",
++                                             "libero_resize_max_abs", "libero_resize_mean_abs_in_uint8")}
++summ.update(n=len(rows), all_mask_equal=all(r["mask_equal"] for r in rows), all_prompt_equal=all(r["prompt_equal"] for r in rows),
++            all_cache_hit=all(r["cache_hit"] for r in rows), action_denorm_max_abs=act_err)
++summ["ok"] = summ["image_max_abs"] == 0 and summ["proprio_max_abs"] == 0 and summ["context_max_abs"] == 0 \
++    and summ["all_mask_equal"] and summ["all_prompt_equal"] and act_err < 1e-6
++out.write_text(json.dumps({"summary": summ, "rows": rows}, indent=1))
++print(json.dumps(summ, indent=1))
+diff --git a/policy/FastWAM/FastWAM/experiments/lff/policy_server.py b/policy/FastWAM/FastWAM/experiments/lff/policy_server.py
+new file mode 100644
+index 0000000..87da8f9
+--- /dev/null
++++ b/policy/FastWAM/FastWAM/experiments/lff/policy_server.py
+@@ -0,0 +1,199 @@
++#!/usr/bin/env python
++"""FastWAM policy server for LFF Bench's VLA evaluator (``scripts/vla_eval.py`` of the benchmark code).
++
++openpi websocket protocol (as in the benchmark's ``scripts/example_policy_server.py``): on connect the server sends a
++msgpack metadata dict; each request is a msgpack observation
++
++  {"observation/image": (256,256,3) uint8, "observation/wrist_image": (256,256,3) uint8,
++   "observation/state": (8,) float, "prompt": str}
++
++and the reply is {"actions": (32, 7) float32} in LFF's convention (OSC delta in [-1, 1], gripper -1 open / +1 close,
++NOT flipped -- the model was trained on LFF's native gripper). The evaluator executes the first ``--replan`` actions.
++
++Model side = the training transforms (experiments/lff/preprocess.py): [agentview | wrist] 224x448 upright, state
++min/max-normalized with the run's dataset_stats.json, prompt -> the training text cache (umt5, 128 tokens; prompts
++not in the cache are encoded with the same T5 on first use). ``FastWAM.infer_action``: 10 denoising steps (the run's
++eval_num_inference_steps), horizon 32, then min/max denormalization, clipped to [-1, 1].
++
++  # from policy/FastWAM/FastWAM, in the FastWAM environment
++  export PYTHONPATH=$PWD/src:$PWD DIFFSYNTH_MODEL_BASE_PATH=<Wan2.2 weights dir>
++  python experiments/lff/policy_server.py --ckpt <run>/checkpoints/weights/step_XXXXXX.pt --port 18000
++"""
++
++from __future__ import annotations
++
++import argparse
++import asyncio
++import logging
++import sys
++import time
++from pathlib import Path
++
++import msgpack
++import numpy as np
++import torch
++
++PROJECT_ROOT = Path(__file__).resolve().parents[2]
++for p in (PROJECT_ROOT, PROJECT_ROOT / "src"):
++    if str(p) not in sys.path:
++        sys.path.insert(0, str(p))
++
++from experiments.lff.preprocess import LFFPreprocessor, load_run_cfg  # noqa: E402
++
++logger = logging.getLogger("fastwam_lff_policy_server")
++
++
++# openpi's msgpack_numpy encoding (lffbench.vla._pack / _unpack)
++def _pack(o):
++    if isinstance(o, np.ndarray):
++        return {b"__ndarray__": True, b"data": o.tobytes(), b"dtype": o.dtype.str, b"shape": o.shape}
++    if isinstance(o, np.generic):
++        return {b"__npgeneric__": True, b"data": o.item(), b"dtype": o.dtype.str}
++    return o
++
++
++def _unpack(o):
++    if b"__ndarray__" in o:
++        return np.ndarray(buffer=o[b"data"], dtype=np.dtype(o[b"dtype"]), shape=o[b"shape"])
++    if b"__npgeneric__" in o:
++        return np.dtype(o[b"dtype"]).type(o[b"data"])
++    return o
++
++
++def load_model(run_cfg, ckpt: str, device: str):
++    """The run's model config, video DiT not loaded from Wan (overwritten by the checkpoint), no ActionDiT init,
++    no text encoder; then the checkpoint's `mot` + `proprio_encoder` loaded strictly."""
++    from hydra.utils import instantiate
++    from omegaconf import OmegaConf
++
++    mcfg = OmegaConf.to_container(run_cfg.model, resolve=True)
++    mcfg.update(skip_dit_load_from_pretrain=True, action_dit_pretrained_path=None, load_text_encoder=False)
++    model = instantiate(OmegaConf.create(mcfg), model_dtype=torch.bfloat16, device=device)
++    payload = torch.load(ckpt, map_location="cpu", weights_only=False)
++    model.mot.load_state_dict(payload["mot"], strict=True)
++    if model.proprio_encoder is not None:
++        model.proprio_encoder.load_state_dict(payload["proprio_encoder"], strict=True)
++    model.eval()
++    return model, payload.get("step")
++
++
++class FastWAMLFFPolicy:
++    def __init__(self, *, ckpt: str, run_dir: str | None, device: str, denoise_steps: int | None, horizon: int,
++                 seed: int, preload_text_encoder: bool, text_cache_dir: str | None = None):
++        ckpt_p = Path(ckpt).resolve()
++        run = Path(run_dir) if run_dir else ckpt_p.parents[2]  # <run>/checkpoints/weights/step_N.pt
++        self.run_cfg = load_run_cfg(run)
++        self.pre = LFFPreprocessor(self.run_cfg, run / "dataset_stats.json", text_cache_dir=text_cache_dir)
++        self.device = device
++        t = time.time()
++        self.model, step = load_model(self.run_cfg, str(ckpt_p), device)
++        self.load_s = time.time() - t
++        self.steps = int(denoise_steps if denoise_steps is not None else self.run_cfg.get("eval_num_inference_steps", 10))
++        self.horizon = int(horizon)
++        expected = int(self.run_cfg.data.train.num_frames) - 1
++        if self.horizon != expected:
++            logger.warning("horizon %d differs from the training action horizon %d", self.horizon, expected)
++        self.seed = int(seed)
++        self.n_req = 0
++        self.text_encoder = self.tokenizer = None
++        if preload_text_encoder:
++            self._load_text_encoder()
++        self.metadata = {"policy": "fastwam-lff", "checkpoint": str(ckpt_p), "step": step, "run_dir": str(run),
++                         "denoise_steps": self.steps, "action_horizon": self.horizon,
++                         "image_layout": "[agentview|wrist] 224x448 upright", "gripper": "-1 open / +1 close"}
++        logger.info("FastWAM LFF policy (loaded in %.1fs): %s", self.load_s, self.metadata)
++
++    def _load_text_encoder(self):
++        from fastwam.models.wan22.helpers.loader import _load_registered_model, _resolve_configs
++        from fastwam.models.wan22.wan_video_text_encoder import HuggingfaceTokenizer
++
++        m = self.run_cfg.model
++        _, text_cfg, _, tok_cfg = _resolve_configs(model_id=str(m.model_id), tokenizer_model_id=str(m.tokenizer_model_id),
++                                                   redirect_common_files=bool(m.redirect_common_files))
++        text_cfg.download_if_necessary()
++        tok_cfg.download_if_necessary()
++        self.text_encoder = _load_registered_model(text_cfg.path, "wan_video_text_encoder", torch_dtype=torch.bfloat16,
++                                                   device=self.device).eval()
++        self.tokenizer = HuggingfaceTokenizer(name=tok_cfg.path, seq_len=self.pre.context_len, clean="whitespace")
++        logger.info("loaded umt5 text encoder for prompts outside the training cache")
++
++    @torch.no_grad()
++    def _encode(self, prompt: str):
++        """Exactly scripts/precompute_text_embeds.py's per-prompt payload."""
++        if self.text_encoder is None:
++            self._load_text_encoder()
++        ids, mask = self.tokenizer([prompt], return_mask=True, add_special_tokens=True)
++        mask = mask.to(device=self.device, dtype=torch.bool)
++        context = self.text_encoder(ids.to(self.device), mask)
++        logger.warning("prompt not in the training text cache, encoded online: %r", prompt[:120])
++        return context[0].to("cpu", torch.bfloat16).contiguous(), mask[0].cpu().contiguous()
++
++    @torch.no_grad()
++    def infer(self, obs: dict) -> np.ndarray:
++        self.n_req += 1
++        image = self.pre.image_input(obs).unsqueeze(0).to(self.device)
++        proprio = self.pre.proprio_input(obs["observation/state"]).to(self.device)
++        context, mask, _ = self.pre.context_input(str(obs["prompt"]), encode_missing=self._encode)
++        out = self.model.infer_action(
++            prompt=None, input_image=image, action_horizon=self.horizon, proprio=proprio,
++            context=context, context_mask=mask, num_inference_steps=self.steps,
++            seed=self.seed * 100000 + self.n_req, rand_device="cpu", tiled=False,
++        )
++        action = self.pre.denormalize_action(out["action"].unsqueeze(0))[0]
++        if action.shape != (self.horizon, 7):
++            raise RuntimeError(f"expected ({self.horizon}, 7) actions, got {action.shape}")
++        return np.clip(action, -1.0, 1.0).astype(np.float32)
++
++
++async def serve(policy: FastWAMLFFPolicy, host: str, port: int) -> None:
++    import websockets
++
++    async def handler(ws):
++        try:
++            await ws.send(msgpack.packb(policy.metadata, default=_pack))
++            await _loop(ws)
++        except websockets.exceptions.ConnectionClosed:  # evaluator process exited without a close frame
++            pass
++
++    async def _loop(ws):
++        async for msg in ws:
++            t0 = time.time()
++            try:
++                obs = msgpack.unpackb(msg, object_hook=_unpack)
++                actions = policy.infer(obs)
++                await ws.send(msgpack.packb({"actions": actions, "server_timing": {"infer_s": time.time() - t0}}, default=_pack))
++            except Exception:  # openpi sends the traceback as text; the client raises it
++                import traceback
++
++                logger.exception("request failed")
++                await ws.send(traceback.format_exc())
++
++    async with websockets.serve(handler, host, port, max_size=None, compression=None, ping_interval=None):
++        print("POLICY READY", policy.metadata, flush=True)
++        await asyncio.Future()
++
++
++def main() -> None:
++    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    ap.add_argument("--ckpt", required=True, help="<run>/checkpoints/weights/step_N.pt")
++    ap.add_argument("--run-dir", default=None, help="dir with config.yaml + dataset_stats.json (default: from --ckpt)")
++    ap.add_argument("--device", default="cuda")
++    ap.add_argument("--denoise-steps", type=int, default=None, help="default: the run's eval_num_inference_steps (10)")
++    ap.add_argument("--horizon", type=int, default=32)
++    ap.add_argument("--seed", type=int, default=0)
++    ap.add_argument("--preload-text-encoder", action="store_true",
++                    help="load umt5 at start (otherwise only when a prompt is missing from the training cache)")
++    ap.add_argument("--text-cache-dir", default=None,
++                    help="umt5 prompt cache dir (default: the run's data.train.text_embedding_cache_dir)")
++    ap.add_argument("--host", default="127.0.0.1")
++    ap.add_argument("--port", type=int, default=18000)
++    a = ap.parse_args()
++    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
++    policy = FastWAMLFFPolicy(ckpt=a.ckpt, run_dir=a.run_dir, device=a.device, denoise_steps=a.denoise_steps,
++                              horizon=a.horizon, seed=a.seed, preload_text_encoder=a.preload_text_encoder,
++                              text_cache_dir=a.text_cache_dir)
++    asyncio.run(serve(policy, a.host, a.port))
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/policy/FastWAM/FastWAM/experiments/lff/preprocess.py b/policy/FastWAM/FastWAM/experiments/lff/preprocess.py
+new file mode 100644
+index 0000000..5f663ad
+--- /dev/null
++++ b/policy/FastWAM/FastWAM/experiments/lff/preprocess.py
+@@ -0,0 +1,114 @@
++"""Observation -> FastWAM model inputs for LFF Bench, reusing the TRAINING transforms (not upstream's LIBERO eval path).
++
++Training path (RobotVideoDataset._get + FastWAMProcessor.preprocess), applied to the first frame of the window:
++  per camera, uint8 [1,3,256,256] -> processor.train_transforms (ToTensor /255, torchvision Resize [224,224], bilinear,
++  antialias) -> cameras concatenated along width in shape_meta order [image | wrist_image] -> ResizeSmallestSide
++  (224x448, a no-op here) -> CenterCrop -> Normalize(0.5, 0.5) -> [-1, 1].
++  state (8) -> processor.normalizer (global min/max -> [-1, 1], clamp +-5); the model uses the window's first state.
++  prompt -> DEFAULT_PROMPT template -> cached umt5 context (len 128), zeroed past the mask, mask set to all ones.
++Upstream's experiments/libero `_center_crop_resize` (PIL bilinear on uint8, rounded) is NOT byte-identical to this.
++Actions: model output is normalized; processor.normalizer backward -> LFF action (gripper -1 open / +1 close, not flipped).
++"""
++from __future__ import annotations
++
++import hashlib
++import os
++import re
++from pathlib import Path
++
++import numpy as np
++import torch
++from hydra.utils import instantiate
++from omegaconf import OmegaConf
++
++from fastwam.datasets.dataset_utils import CenterCrop, Normalize, ResizeSmallestSideAspectPreserving
++from fastwam.datasets.lerobot.robot_video_dataset import DEFAULT_PROMPT
++from fastwam.datasets.lerobot.utils.normalizer import load_dataset_stats_from_json
++
++OBS_KEYS = {"image": "observation/image", "wrist_image": "observation/wrist_image"}
++
++
++class LFFPreprocessor:
++    def __init__(self, run_cfg, dataset_stats_path: str, text_cache_dir: str | None = None):
++        self.cfg = run_cfg
++        dcfg = run_cfg.data.train
++        self.processor = instantiate(dcfg.processor)
++        self.processor.set_normalizer_from_stats(load_dataset_stats_from_json(str(dataset_stats_path)))
++        self.processor.train()  # training used train_transforms (identical to val_transforms in lff_2cam.yaml)
++        self.image_meta = list(self.processor.shape_meta["images"])
++        self.concat = str(dcfg.get("concat_multi_camera", "horizontal"))
++        if self.concat != "horizontal" or int(self.processor.num_output_cameras) != len(self.image_meta):
++            raise ValueError(f"only the lff_2cam layout is supported (got concat={self.concat})")
++        vs = list(dcfg.video_size)
++        self.resize = ResizeSmallestSideAspectPreserving(args={"img_w": vs[1], "img_h": vs[0]})
++        self.crop = CenterCrop(args={"img_w": vs[1], "img_h": vs[0]})
++        self.normalize = Normalize(args={"mean": 0.5, "std": 0.5})
++        self.context_len = int(dcfg.context_len)
++        self.text_cache_dir = str(text_cache_dir or dcfg.text_embedding_cache_dir)
++        model_id = str(run_cfg.model.get("model_id", "Wan-AI/Wan2.2-TI2V-5B"))
++        self.enc_id = re.sub(r"[^a-z0-9]+", "", model_id.split("/")[-1].lower()) or "textenc"
++        self._extra_context: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
++        self._text_encoder = None
++
++    # ---- image -------------------------------------------------------------------------------------------------
++    def image_input(self, obs: dict) -> torch.Tensor:
++        """-> float32 [3, 224, 448] in [-1, 1], exactly video[:, 0] of a training sample."""
++        cams = []
++        for meta in self.image_meta:
++            img = np.asarray(obs[OBS_KEYS[meta["key"]]])
++            if img.dtype != np.uint8 or img.ndim != 3 or img.shape[2] != 3:
++                raise ValueError(f"{OBS_KEYS[meta['key']]}: expected HxWx3 uint8, got {img.shape} {img.dtype}")
++            x = torch.from_numpy(np.ascontiguousarray(img)).permute(2, 0, 1).unsqueeze(0)  # [1, 3, H, W] uint8
++            for trans in self.processor.train_transforms:
++                x = trans(x)
++            cams.append(x)
++        video = torch.cat(cams, dim=-1)  # [1, 3, 224, 448]
++        video = self.normalize(self.crop(self.resize(video)))
++        return video[0]
++
++    # ---- state -------------------------------------------------------------------------------------------------
++    def proprio_input(self, state) -> torch.Tensor:
++        key = self.processor.shape_meta["state"][0]["key"]
++        batch = {"state": {key: torch.as_tensor(np.asarray(state, np.float32)).reshape(1, -1)}}
++        batch = self.processor.action_state_transform(batch)
++        batch = self.processor.normalizer.forward(batch)
++        return batch["state"][key][0].float()  # [8]
++
++    # ---- text --------------------------------------------------------------------------------------------------
++    def prompt_text(self, task: str) -> str:
++        return DEFAULT_PROMPT.format(task=task)
++
++    def cache_path(self, prompt: str) -> str:
++        h = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
++        return os.path.join(self.text_cache_dir, f"{h}.t5_len{self.context_len}.{self.enc_id}.pt")
++
++    def context_input(self, task: str, encode_missing=None) -> tuple[torch.Tensor, torch.Tensor, bool]:
++        """-> (context [L, 4096] bf16, mask [L] all-True, cache_hit). Same post-processing as RobotVideoDataset."""
++        prompt = self.prompt_text(task)
++        path = self.cache_path(prompt)
++        hit = os.path.exists(path)
++        if hit:
++            payload = torch.load(path, map_location="cpu")
++            context, mask = payload["context"], payload["mask"].bool()
++        elif prompt in self._extra_context:
++            context, mask = self._extra_context[prompt]
++        else:
++            if encode_missing is None:
++                raise FileNotFoundError(f"prompt not in the training text cache ({path}): {prompt!r}")
++            context, mask = encode_missing(prompt)
++            self._extra_context[prompt] = (context, mask)
++        if context.shape[0] != self.context_len or mask.shape[0] != self.context_len:
++            raise ValueError(f"context length {tuple(context.shape)} != {self.context_len}")
++        context = context.clone()
++        context[~mask] = 0.0
++        return context, torch.ones_like(mask), hit
++
++    # ---- actions -----------------------------------------------------------------------------------------------
++    def denormalize_action(self, action: torch.Tensor) -> np.ndarray:
++        key = self.processor.shape_meta["action"][0]["key"]
++        norm = self.processor.normalizer.normalizers["action"][key]
++        return norm.backward(action.to(dtype=torch.float32, device="cpu")).numpy()
++
++
++def load_run_cfg(run_dir: str | Path):
++    return OmegaConf.load(str(Path(run_dir) / "config.yaml"))
+diff --git a/policy/FastWAM/FastWAM/src/fastwam/datasets/lerobot/lerobot/datasets/video_utils.py b/policy/FastWAM/FastWAM/src/fastwam/datasets/lerobot/lerobot/datasets/video_utils.py
+index 9dd6fee..f8834ac 100644
+--- a/policy/FastWAM/FastWAM/src/fastwam/datasets/lerobot/lerobot/datasets/video_utils.py
++++ b/policy/FastWAM/FastWAM/src/fastwam/datasets/lerobot/lerobot/datasets/video_utils.py
+@@ -68,13 +68,49 @@ def decode_video_frames(
+             warnings.warn(
+                 f"torchcodec video decode failed ({type(err).__name__}: {err}); falling back to torchvision/pyav."
+             )
+-            return decode_video_frames_torchvision(video_path, timestamps, tolerance_s, backend="pyav")
+-    elif backend in ["pyav", "video_reader"]:
++            return decode_video_frames_pyav(video_path, timestamps, tolerance_s)
++    elif backend == "pyav":
++        return decode_video_frames_pyav(video_path, timestamps, tolerance_s)
++    elif backend == "video_reader":
+         return decode_video_frames_torchvision(video_path, timestamps, tolerance_s, backend)
+     else:
+         raise ValueError(f"Unsupported video backend: {backend}")
+ 
+ 
++
++def decode_video_frames_pyav(video_path: Path | str, timestamps: list[float], tolerance_s: float) -> torch.Tensor:
++    """PyAV-only equivalent of ``decode_video_frames_torchvision(..., backend="pyav")``.
++
++    LFF change: some torchvision builds have no ``torchvision.io.VideoReader`` (and torchcodec may be unavailable),
++    so decode with PyAV directly: seek to the keyframe at or before the first timestamp, decode forward up to the last,
++    and pick the closest frame per timestamp (same tolerance check). Returns float32 (N, C, H, W) in [0, 1].
++    """
++    import av
++
++    first_ts, last_ts = min(timestamps), max(timestamps)
++    loaded_frames, loaded_ts = [], []
++    with av.open(str(video_path)) as container:
++        stream = container.streams.video[0]
++        container.seek(int(first_ts / stream.time_base), stream=stream, backward=True, any_frame=False)
++        for frame in container.decode(stream):
++            current_ts = float(frame.pts * stream.time_base)
++            loaded_frames.append(torch.from_numpy(frame.to_ndarray(format="rgb24")).permute(2, 0, 1))
++            loaded_ts.append(current_ts)
++            if current_ts >= last_ts:
++                break
++    query_ts = torch.tensor(timestamps, dtype=torch.float32)
++    loaded_ts_t = torch.tensor(loaded_ts, dtype=torch.float32)
++    dist = torch.cdist(query_ts[:, None], loaded_ts_t[:, None], p=1)
++    min_, argmin_ = dist.min(1)
++    is_within_tol = min_ < tolerance_s
++    assert is_within_tol.all(), (
++        f"query timestamps violate the tolerance ({min_[~is_within_tol]} > {tolerance_s=}); "
++        f"queried {query_ts}, loaded {loaded_ts_t}, video {video_path}"
++    )
++    closest_frames = torch.stack([loaded_frames[idx] for idx in argmin_]).type(torch.float32) / 255
++    assert len(timestamps) == len(closest_frames)
++    return closest_frames
++
+ def decode_video_frames_torchvision(
+     video_path: Path | str,
+     timestamps: list[float],
+diff --git a/policy/FastWAM/FastWAM/src/fastwam/trainer.py b/policy/FastWAM/FastWAM/src/fastwam/trainer.py
+index 75e0f2e..98e47d9 100644
+--- a/policy/FastWAM/FastWAM/src/fastwam/trainer.py
++++ b/policy/FastWAM/FastWAM/src/fastwam/trainer.py
+@@ -55,6 +55,13 @@ class Wan22Trainer:
+                 "Expected one of: ['no', 'fp16', 'bf16']."
+             )
+         self.wandb_enabled = bool(cfg.wandb.enabled)
++        # LFF additions (defaults keep upstream behavior):
++        #   freeze_video_expert: train only the action expert (+ proprio encoder); used for single-card smoke tests.
++        #   keep_last_n_states: delete older full accelerate/DeepSpeed state dirs after each successful save
++        #     (weights/*.pt are always kept).
++        self.freeze_video_expert = bool(cfg.get("freeze_video_expert", False))
++        keep_last = cfg.get("keep_last_n_states", None)
++        self.keep_last_n_states = int(keep_last) if keep_last is not None else None
+ 
+         self.accelerator = Accelerator(
+             gradient_accumulation_steps=self.gradient_accumulation_steps,
+@@ -81,11 +88,16 @@ class Wan22Trainer:
+ 
+         # Freeze non-trainable modules before optimizer/deepspeed initialization.
+         # This keeps DiT (+ optional proprio encoder) as trainable when ZeRO builds optimizer state.
+-        self._apply_dit_only_train_mode(self.model)
+-        trainable_params = list(self.model.dit.parameters())
++        self._apply_dit_only_train_mode(self.model, freeze_video_expert=self.freeze_video_expert)
++        trainable_params = [p for p in self.model.dit.parameters() if p.requires_grad]
+         proprio_encoder = getattr(self.model, "proprio_encoder", None)
+         if proprio_encoder is not None:
+             trainable_params.extend(list(proprio_encoder.parameters()))
++        logger.info(
++            "Trainable params: %.3fB (freeze_video_expert=%s)",
++            sum(p.numel() for p in trainable_params) / 1e9,
++            self.freeze_video_expert,
++        )
+         self.optimizer = torch.optim.AdamW(
+             trainable_params,
+             lr=self.learning_rate,
+@@ -117,6 +129,16 @@ class Wan22Trainer:
+         ensure_dir(self.state_dir)
+         ensure_dir(self.eval_dir)
+ 
++        # LFF fix: a weights-only `resume=<.pt>` must be loaded BEFORE accelerator.prepare. Upstream loaded it after
++        # prepare, but DeepSpeed ZeRO snapshots its fp32 master weights at prepare time, so the first optimizer step
++        # silently restored the pre-load weights (observed in a warm-started continuation run: loss 1.74 at step 10
++        # vs 0.08 at the end of the run it warm-started from).
++        self._weights_loaded_before_prepare = False
++        if self.resume and Path(str(self.resume)).is_file():
++            logger.info("Loading weight checkpoint only (before accelerator.prepare): %s", self.resume)
++            self.model.load_checkpoint(str(self.resume), optimizer=None)
++            self._weights_loaded_before_prepare = True
++
+         self.model, self.optimizer, self.train_loader, self.scheduler = self.accelerator.prepare(
+             self.model, self.optimizer, self.train_loader, self.scheduler
+         )
+@@ -273,6 +295,8 @@ class Wan22Trainer:
+             return
+         if not resume_path.exists():
+             raise FileNotFoundError(f"Resume checkpoint not found: {resume}")
++        if getattr(self, "_weights_loaded_before_prepare", False):
++            return
+         logger.info("Loading weight checkpoint only: %s", resume)
+         self.accelerator.unwrap_model(self.model).load_checkpoint(str(resume_path), optimizer=None)
+         logger.warning("Loaded .pt weights only; optimizer/scheduler/step were not restored under ZeRO2.")
+@@ -281,14 +305,16 @@ class Wan22Trainer:
+         # Match DiffSynth's freeze_except("dit"): only DiT stays trainable/in-train-mode.
+         logger.info("Setting DiT to train mode and freezing other model components.")
+         model = self.accelerator.unwrap_model(self.model)
+-        self._apply_dit_only_train_mode(model)
++        self._apply_dit_only_train_mode(model, freeze_video_expert=self.freeze_video_expert)
+ 
+     @staticmethod
+-    def _apply_dit_only_train_mode(model):
++    def _apply_dit_only_train_mode(model, freeze_video_expert: bool = False):
+         model.eval()
+         model.requires_grad_(False)
+         model.dit.train()
+         model.dit.requires_grad_(True)
++        if freeze_video_expert:
++            model.video_expert.requires_grad_(False)
+         proprio_encoder = getattr(model, "proprio_encoder", None)
+         if proprio_encoder is not None:
+             proprio_encoder.train()
+@@ -594,10 +620,25 @@ class Wan22Trainer:
+         self.accelerator.save_state(output_dir=state_path)
+         if self.accelerator.is_main_process:
+             self._save_trainer_state(state_path)
++            self._prune_old_states(keep_path=state_path)
+         self.accelerator.wait_for_everyone()
+ 
+         return {"weights_path": ckpt_path, "state_path": state_path}
+ 
++    def _prune_old_states(self, keep_path: str):
++        if self.keep_last_n_states is None or self.keep_last_n_states < 1:
++            return
++        import shutil
++
++        complete = sorted(
++            p for p in Path(self.state_dir).glob("step_*")
++            if p.is_dir() and (p / "trainer_state.json").exists()
++        )
++        stale = [p for p in complete[: -self.keep_last_n_states] if str(p) != str(keep_path)]
++        for p in stale:
++            logger.info("[ckpt] pruning old training state %s (keep_last_n_states=%d)", p, self.keep_last_n_states)
++            shutil.rmtree(p, ignore_errors=True)
++
+     def load_training_state(self, state_dir: str):
+         self.accelerator.load_state(input_dir=state_dir)
+         state_file = Path(state_dir) / "trainer_state.json"

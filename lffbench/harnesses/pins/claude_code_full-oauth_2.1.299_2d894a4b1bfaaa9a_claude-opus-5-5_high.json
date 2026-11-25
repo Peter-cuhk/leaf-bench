@@ -1,0 +1,15 @@
+{
+ "key": "claude_code_full-oauth|2.1.299|2d894a4b1bfaaa9a|claude-opus-5-5|high",
+ "fingerprint_sha256": "1e12511be3f4985ca25bad34cc2db4a0b317d6565b2d12034672aaac2d97bc85",
+ "written": "2026-10-21 05:19:32",
+ "summary": {
+  "system_chars": 5629,
+  "tools": [
+   "mcp__lff__robot",
+   "mcp__lff__shell",
+   "mcp__lff__view_images"
+  ],
+  "effort_in_request": "high",
+  "model_in_request": "claude-opus-5-5"
+ }
+}

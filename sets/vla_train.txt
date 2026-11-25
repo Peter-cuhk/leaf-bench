@@ -1,0 +1,37 @@
+# VLA / WAM training instances: the first two evaluation seeds of each of the 34 single-cause tasks (the fine-tuning
+# data comes from successful agent attempts on these instances; Clear Cover and Tidy Stack also use successes on four
+# further non-evaluation seeds).
+l1_bias_place:3001,3002
+l1_height_bias:3000,3001
+l1_yaw_bias:3000,3001
+l2_turntable_restore:3000,3001
+l2_knock_restore:3000,3001
+l2_restore_layout:3000,3001
+l6_swap_interrupt:3000,3001
+l6_sequence_resume:3000,3001
+l6_count_into_box:3000,3002
+lh_lid_box:3000,3001
+lh_bridge:3001,3002
+lh_bystander:3000,3001
+lh_nudge_row:3000,3001
+l3_wall_flush:3000,3001
+l7_key_turn:3001,3003
+l3_too_wide_push:3000,3001
+l3_card_edge:3000,3001
+l3_under_table_tool:3000,3001
+l4_fit_container:3000,3001
+lh_false_bottom_lid:3000,3001
+lh_clear_cover:3000,3001
+l4_nest_order:3000,3001
+l7_offcenter_push:3000,3001
+l5_slide_to_target:3000,3001
+l5_tablecloth_pull:3000,3001
+l3_card_shelf:3003,3004
+l5_loaded_beam:3000,3001
+l5_slippery_lift:3000,3001
+lh_tray_delivery:3000,3002
+lh_balance_board:3000,3001
+lh_tidy_stack:3000,3002
+lh_wobbly_table:3001,3002
+lh_shelf_droop:3000,3001
+lh_drawer_cabinet:3000,3001

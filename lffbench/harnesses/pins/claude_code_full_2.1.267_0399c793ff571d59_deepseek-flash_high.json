@@ -1,0 +1,15 @@
+{
+ "key": "claude_code_full|2.1.267|0399c793ff571d59|deepseek-flash|high",
+ "fingerprint_sha256": "189cde183af8b300854d48b4f8952a6ebdf53462343e87c0062ad4c761943d9c",
+ "written": "2026-10-30 15:54:07",
+ "summary": {
+  "system_chars": 6047,
+  "tools": [
+   "mcp__lff__robot",
+   "mcp__lff__shell",
+   "mcp__lff__view_images"
+  ],
+  "effort_in_request": "high",
+  "model_in_request": "deepseek-flash"
+ }
+}

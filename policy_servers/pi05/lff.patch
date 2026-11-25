@@ -1,0 +1,230 @@
+diff --git a/packages/openpi-client/src/openpi_client/websocket_client_policy.py b/packages/openpi-client/src/openpi_client/websocket_client_policy.py
+index 466685e..e871071 100644
+--- a/packages/openpi-client/src/openpi_client/websocket_client_policy.py
++++ b/packages/openpi-client/src/openpi_client/websocket_client_policy.py
+@@ -15,7 +15,13 @@ class WebsocketClientPolicy(_base_policy.BasePolicy):
+     See WebsocketPolicyServer for a corresponding server implementation.
+     """
+ 
+-    def __init__(self, host: str = "0.0.0.0", port: Optional[int] = None, api_key: Optional[str] = None) -> None:
++    def __init__(
++        self,
++        host: str = "0.0.0.0",
++        port: Optional[int] = None,
++        api_key: Optional[str] = None,
++        open_timeout: Optional[float] = None,
++    ) -> None:
+         if host.startswith("ws"):
+             self._uri = host
+         else:
+@@ -24,6 +30,7 @@ class WebsocketClientPolicy(_base_policy.BasePolicy):
+             self._uri += f":{port}"
+         self._packer = msgpack_numpy.Packer()
+         self._api_key = api_key
++        self._open_timeout = open_timeout
+         self._ws, self._server_metadata = self._wait_for_server()
+ 
+     def get_server_metadata(self) -> Dict:
+@@ -35,7 +42,11 @@ class WebsocketClientPolicy(_base_policy.BasePolicy):
+             try:
+                 headers = {"Authorization": f"Api-Key {self._api_key}"} if self._api_key else None
+                 conn = websockets.sync.client.connect(
+-                    self._uri, compression=None, max_size=None, additional_headers=headers
++                    self._uri,
++                    compression=None,
++                    max_size=None,
++                    additional_headers=headers,
++                    open_timeout=self._open_timeout,
+                 )
+                 metadata = msgpack_numpy.unpackb(conn.recv())
+                 return conn, metadata
+diff --git a/scripts/serve_pi05_lff.py b/scripts/serve_pi05_lff.py
+new file mode 100644
+index 0000000..ad81cd6
+--- /dev/null
++++ b/scripts/serve_pi05_lff.py
+@@ -0,0 +1,35 @@
++#!/usr/bin/env python3
++"""Serve a pi05_lff checkpoint for the benchmark's scripts/vla_eval.py with openpi's own policy and websocket server.
++
++scripts/serve_policy.py takes the dataset name from the config, whose norm stats live under that name in the checkpoint
++(<step>/assets/<repo id>/norm_stats.json); checkpoints of datasets trained with --data.repo-id need it passed along.
++The server listens on 127.0.0.1 only; run the evaluator on the same host or forward the port.
++
++  python scripts/serve_pi05_lff.py --dir <checkpoints>/pi05_lff/<exp>/<step> --repo-id <repo id> --port 18000
++"""
++import argparse
++import dataclasses
++import logging
++
++from openpi.policies import policy_config
++from openpi.serving import websocket_policy_server
++from openpi.training import config as openpi_config
++
++
++def main():
++    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    ap.add_argument("--dir", required=True)
++    ap.add_argument("--repo-id", required=True)
++    ap.add_argument("--port", type=int, default=18000)
++    a = ap.parse_args()
++    logging.basicConfig(level=logging.INFO, force=True)
++    cfg = openpi_config.get_config("pi05_lff")
++    cfg = dataclasses.replace(cfg, data=dataclasses.replace(cfg.data, repo_id=a.repo_id))
++    policy = policy_config.create_trained_policy(cfg, a.dir)
++    metadata = dict(policy.metadata, checkpoint=a.dir, repo_id=a.repo_id)
++    print("POLICY READY", metadata, flush=True)
++    websocket_policy_server.WebsocketPolicyServer(policy=policy, host="127.0.0.1", port=a.port, metadata=metadata).serve_forever()
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/scripts/train.py b/scripts/train.py
+index 5d28941..5bf450d 100644
+--- a/scripts/train.py
++++ b/scripts/train.py
+@@ -226,12 +226,13 @@ def main(config: _config.TrainConfig):
+     batch = next(data_iter)
+     logging.info(f"Initialized data loader:\n{training_utils.array_tree_to_info(batch)}")
+ 
+-    # Log images from first batch to sanity check.
+-    images_to_log = [
+-        wandb.Image(np.concatenate([np.array(img[i]) for img in batch[0].images.values()], axis=1))
+-        for i in range(min(5, len(next(iter(batch[0].images.values())))))
+-    ]
+-    wandb.log({"camera_views": images_to_log}, step=0)
++    # Log images from first batch to sanity check. On several hosts the batch is not addressable from one process.
++    if jax.process_count() == 1:
++        images_to_log = [
++            wandb.Image(np.concatenate([np.array(img[i]) for img in batch[0].images.values()], axis=1))
++            for i in range(min(5, len(next(iter(batch[0].images.values())))))
++        ]
++        wandb.log({"camera_views": images_to_log}, step=0)
+ 
+     train_state, train_state_sharding = init_train_state(config, init_rng, mesh, resume=resuming)
+     jax.block_until_ready(train_state)
+diff --git a/src/openpi/models/model.py b/src/openpi/models/model.py
+index 29618b4..9029cef 100644
+--- a/src/openpi/models/model.py
++++ b/src/openpi/models/model.py
+@@ -312,7 +312,8 @@ def restore_params(
+ 
+     with ocp.PyTreeCheckpointer() as ckptr:
+         metadata = ckptr.metadata(params_path)
+-        item = {"params": metadata["params"]}
++        # newer orbax (e.g. 0.11.31) wraps the tree in StepMetadata; on 0.11.13 this is the tree itself
++        item = {"params": getattr(metadata, "item_metadata", metadata)["params"]}
+ 
+         params = ckptr.restore(
+             params_path,
+diff --git a/src/openpi/policies/libero_policy.py b/src/openpi/policies/libero_policy.py
+index fe5aab0..4e297c7 100644
+--- a/src/openpi/policies/libero_policy.py
++++ b/src/openpi/policies/libero_policy.py
+@@ -52,6 +52,14 @@ class LiberoInputs(transforms.DataTransformFn):
+         base_image = _parse_image(data["observation/image"])
+         wrist_image = _parse_image(data["observation/wrist_image"])
+ 
++        # Optional initial-frame input: when the caller supplies the episode's first
++        # frame as "observation/initial_image", it goes into the otherwise-unused third
++        # image slot with its mask turned on. Without the key (as in pi05_lff training
++        # and the benchmark's evaluator) the inputs are identical to upstream.
++        initial_image = data.get("observation/initial_image")
++        has_initial = initial_image is not None
++        third_image = _parse_image(initial_image) if has_initial else np.zeros_like(base_image)
++
+         # Create inputs dict. Do not change the keys in the dict below.
+         inputs = {
+             "state": data["observation/state"],
+@@ -59,13 +67,15 @@ class LiberoInputs(transforms.DataTransformFn):
+                 "base_0_rgb": base_image,
+                 "left_wrist_0_rgb": wrist_image,
+                 # Pad any non-existent images with zero-arrays of the appropriate shape.
+-                "right_wrist_0_rgb": np.zeros_like(base_image),
++                "right_wrist_0_rgb": third_image,
+             },
+             "image_mask": {
+                 "base_0_rgb": np.True_,
+                 "left_wrist_0_rgb": np.True_,
+                 # We only mask padding images for pi0 model, not pi0-FAST. Do not change this for your own dataset.
+-                "right_wrist_0_rgb": np.True_ if self.model_type == _model.ModelType.PI0_FAST else np.False_,
++                "right_wrist_0_rgb": np.True_
++                if (has_initial or self.model_type == _model.ModelType.PI0_FAST)
++                else np.False_,
+             },
+         }
+ 
+diff --git a/src/openpi/training/config.py b/src/openpi/training/config.py
+index 4ca47e1..e3f5f2f 100644
+--- a/src/openpi/training/config.py
++++ b/src/openpi/training/config.py
+@@ -5,6 +5,7 @@ from collections.abc import Sequence
+ import dataclasses
+ import difflib
+ import logging
++import os
+ import pathlib
+ from typing import Any, Literal, Protocol, TypeAlias
+ 
+@@ -762,6 +763,35 @@ _CONFIGS = [
+         num_train_steps=30_000,
+     ),
+     #
++    # LEAF benchmark (lffbench): fine-tuning on the benchmark's agent replays, converted to a local LeRobot dataset with
++    # openpi's LIBERO keys. Everything is pi05_libero except the dataset; start from pi05_base with this dataset's norm
++    # stats, because the replays' position actions are 0.1 m per step (LIBERO: 0.05 m).
++    # The dataset is read from $HF_LEROBOT_HOME/<repo_id>; set LFF_DATASET_REPO_ID (or pass --data.repo-id). To load
++    # pi05_base from a local copy instead of the official checkpoint, set PI05_BASE_PARAMS to its params directory.
++    #
++    TrainConfig(
++        name="pi05_lff",
++        model=pi0_config.Pi0Config(pi05=True, action_horizon=10, discrete_state_input=False),
++        data=LeRobotLiberoDataConfig(
++            repo_id=os.environ.get("LFF_DATASET_REPO_ID", "lff_sft"),
++            base_config=DataConfig(prompt_from_task=True),
++            extra_delta_transform=False,
++        ),
++        batch_size=256,
++        lr_schedule=_optimizer.CosineDecaySchedule(
++            warmup_steps=10_000,
++            peak_lr=5e-5,
++            decay_steps=1_000_000,
++            decay_lr=5e-5,
++        ),
++        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
++        ema_decay=0.999,
++        weight_loader=weight_loaders.CheckpointWeightLoader(
++            os.environ.get("PI05_BASE_PARAMS", "gs://openpi-assets/checkpoints/pi05_base/params")
++        ),
++        num_train_steps=30_000,
++    ),
++    #
+     # Fine-tuning Aloha configs.
+     #
+     # This is a test config that is used to illustate how train on a custom LeRobot dataset.
+diff --git a/src/openpi/training/data_loader.py b/src/openpi/training/data_loader.py
+index e2ee7dd..1cc68f2 100644
+--- a/src/openpi/training/data_loader.py
++++ b/src/openpi/training/data_loader.py
+@@ -409,9 +409,6 @@ class TorchDataLoader:
+                 execute in the main process.
+             seed: The seed to use for shuffling the data.
+         """
+-        if jax.process_count() > 1:
+-            raise NotImplementedError("Data loading with multiple processes is not supported.")
+-
+         if len(dataset) < local_batch_size:
+             raise ValueError(f"Local batch size ({local_batch_size}) is larger than the dataset size ({len(dataset)}).")
+ 
+@@ -429,8 +426,10 @@ class TorchDataLoader:
+         if num_workers > 0:
+             mp_context = multiprocessing.get_context("spawn")
+ 
++        # Each process of a multi-host job loads its slice of the global batch (make_array_from_process_local_data below),
++        # so each needs its own shuffling order; on one process this is the original seed.
+         generator = torch.Generator()
+-        generator.manual_seed(seed)
++        generator.manual_seed(seed + jax.process_index())
+         self._data_loader = torch.utils.data.DataLoader(
+             typing.cast(torch.utils.data.Dataset, dataset),
+             batch_size=local_batch_size,

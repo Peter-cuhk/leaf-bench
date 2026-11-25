@@ -1,0 +1,632 @@
+diff --git a/benchmarks/lff/policy_server.py b/benchmarks/lff/policy_server.py
+new file mode 100644
+index 0000000..93b8102
+--- /dev/null
++++ b/benchmarks/lff/policy_server.py
+@@ -0,0 +1,155 @@
++#!/usr/bin/env python
++"""OpenWAM-α policy server for LFF Bench's VLA evaluator (the benchmark's ``scripts/vla_eval.py``).
++
++Speaks the openpi websocket protocol, like the pi0.5 adapter's ``scripts/serve_pi05_lff.py``: on connect the server
++sends a msgpack metadata dict; each request is a msgpack observation
++
++  {"observation/image": (256,256,3) uint8, "observation/wrist_image": (256,256,3) uint8,
++   "observation/state": (8,) float, "prompt": str}
++
++and the reply is {"actions": (32, 7) float32} in LFF's action convention (OSC delta in [-1, 1], gripper +1 = close).
++The evaluator executes the first ``--replan`` actions of each chunk.
++
++Model side is exactly the training reader (``openwam.dataloader.lff``): the 384x320 L-shape canvas (image top,
++wrist bottom-left, upright), state -> native_delta_eef10 proprio, and predicted EEF10 actions mapped back by
++``eef10_to_lff_action7`` (rot6d -> axis-angle, gripper sign flipped back), clipped to [-1, 1].
++
++  export PYTHONPATH=$PWD TMPDIR=/tmp
++  python benchmarks/lff/policy_server.py --ckpt-dir <run>/training [--ckpt-name checkpoint_step_N.safetensors] --port 18000
++"""
++
++from __future__ import annotations
++
++import argparse
++import asyncio
++import logging
++import sys
++import time
++from pathlib import Path
++
++import msgpack
++import numpy as np
++from PIL import Image
++
++PROJECT_ROOT = Path(__file__).resolve().parents[2]
++sys.path.insert(0, str(PROJECT_ROOT))
++
++logger = logging.getLogger("lff_policy_server")
++
++
++# openpi's msgpack_numpy encoding (lffbench.vla._pack / _unpack)
++def _pack(o):
++    if isinstance(o, np.ndarray):
++        return {b"__ndarray__": True, b"data": o.tobytes(), b"dtype": o.dtype.str, b"shape": o.shape}
++    if isinstance(o, np.generic):
++        return {b"__npgeneric__": True, b"data": o.item(), b"dtype": o.dtype.str}
++    return o
++
++
++def _unpack(o):
++    if b"__ndarray__" in o:
++        return np.ndarray(buffer=o[b"data"], dtype=np.dtype(o[b"dtype"]), shape=o[b"shape"])
++    if b"__npgeneric__" in o:
++        return np.dtype(o[b"dtype"]).type(o[b"data"])
++    return o
++
++
++class LFFPolicy:
++    def __init__(self, *, ckpt_dir: str, ckpt_name: str | None, device: str, denoise_steps: int | None, seed: int,
++                 compile_enabled: bool):
++        from omegaconf import OmegaConf
++
++        from openwam.deploy.engine import JointInferenceEngine
++        from openwam.deploy.model_loader import load_from_checkpoint_dir
++        from openwam.deploy.server import merge_deploy_cfg
++
++        training_cfg, arch = load_from_checkpoint_dir(ckpt_dir, device=device, ckpt_name=ckpt_name)
++        deploy_cfg = OmegaConf.load(PROJECT_ROOT / "configs" / "deploy.yaml")
++        OmegaConf.update(deploy_cfg, "optimization.compile.enabled", bool(compile_enabled), merge=False)
++        OmegaConf.update(deploy_cfg, "optimization.decode_video", False, merge=False)
++        if denoise_steps is not None:
++            OmegaConf.update(deploy_cfg, "inference.denoise_steps", int(denoise_steps), merge=False)
++        self.cfg = merge_deploy_cfg(training_cfg, deploy_cfg)
++        self.engine = JointInferenceEngine(cfg=self.cfg, architecture=arch)
++        dl = training_cfg.dataloader
++        if str(OmegaConf.select(dl, "type")) != "lff":
++            raise ValueError(f"{ckpt_dir}: trained on dataloader.type={OmegaConf.select(dl, 'type')}, not lff")
++        self.height = int(OmegaConf.select(dl, "height", default=384))
++        self.width = int(OmegaConf.select(dl, "width", default=320))
++        self.seed = int(seed)
++        self.n_req = 0
++        self.metadata = {"policy": "openwam-alpha-lff", "checkpoint": f"{ckpt_dir}/{ckpt_name or 'latest'}",
++                         "denoise_steps": int(self.cfg.inference.denoise_steps), "action_horizon": 32}
++        logger.info("LFF OpenWAM policy: %s", self.metadata)
++
++    def canvas(self, image: np.ndarray, wrist: np.ndarray) -> Image.Image:
++        from openwam.dataloader.lff import CAMERA_LAYOUT
++        from openwam.dataloader.transforms.multiview import assemble_multiview_layout
++
++        frames = {"image": Image.fromarray(np.ascontiguousarray(image, dtype=np.uint8)),
++                  "wrist_image": Image.fromarray(np.ascontiguousarray(wrist, dtype=np.uint8))}
++        return assemble_multiview_layout(frames, list(CAMERA_LAYOUT), self.height, self.width)
++
++    def infer(self, obs: dict) -> np.ndarray:
++        from openwam.dataloader.lff import eef10_to_lff_action7, lff_state8_to_eef10
++
++        self.n_req += 1
++        cond = {
++            "prompt": str(obs["prompt"]),
++            "first_frame_image": [self.canvas(obs["observation/image"], obs["observation/wrist_image"])],
++            "proprio": lff_state8_to_eef10(np.asarray(obs["observation/state"], np.float32))[0],
++            "seed": self.seed * 100000 + self.n_req,
++        }
++        actions = np.asarray(self.engine.generate(cond)["actions"], np.float32)
++        if actions.ndim != 2 or actions.shape[-1] != 10:
++            raise RuntimeError(f"expected (32, 10) EEF10 actions, got {actions.shape}")
++        return np.clip(eef10_to_lff_action7(actions), -1.0, 1.0).astype(np.float32)
++
++
++async def serve(policy: LFFPolicy, host: str, port: int) -> None:
++    import websockets
++
++    async def handler(ws):
++        try:
++            await ws.send(msgpack.packb(policy.metadata, default=_pack))
++            await _loop(ws)
++        except websockets.exceptions.ConnectionClosed:  # evaluator process exited without a close frame
++            pass
++
++    async def _loop(ws):
++        async for msg in ws:
++            t0 = time.time()
++            try:
++                obs = msgpack.unpackb(msg, object_hook=_unpack)
++                actions = policy.infer(obs)
++                await ws.send(msgpack.packb({"actions": actions, "server_timing": {"infer_s": time.time() - t0}}, default=_pack))
++            except Exception:  # openpi sends the traceback as text; the client raises it
++                import traceback
++
++                logger.exception("request failed")
++                await ws.send(traceback.format_exc())
++
++    async with websockets.serve(handler, host, port, max_size=None, compression=None, ping_interval=None):
++        print("POLICY READY", policy.metadata, flush=True)
++        await asyncio.Future()
++
++
++def main() -> None:
++    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    ap.add_argument("--ckpt-dir", required=True)
++    ap.add_argument("--ckpt-name", default=None)
++    ap.add_argument("--device", default="cuda")
++    ap.add_argument("--denoise-steps", type=int, default=None)
++    ap.add_argument("--seed", type=int, default=0)
++    ap.add_argument("--compile", action="store_true", help="torch.compile (first request compiles for minutes)")
++    ap.add_argument("--host", default="127.0.0.1")
++    ap.add_argument("--port", type=int, default=18000)
++    a = ap.parse_args()
++    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
++    policy = LFFPolicy(ckpt_dir=a.ckpt_dir, ckpt_name=a.ckpt_name, device=a.device, denoise_steps=a.denoise_steps,
++                       seed=a.seed, compile_enabled=a.compile)
++    asyncio.run(serve(policy, a.host, a.port))
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/configs/dataloader/lff.yaml b/configs/dataloader/lff.yaml
+new file mode 100644
+index 0000000..865ad46
+--- /dev/null
++++ b/configs/dataloader/lff.yaml
+@@ -0,0 +1,24 @@
++type: lff
++
++# LFF Bench replay set (LeRobot v2.1): the same training split as the pi0.5 adapter
++# (511 successful attempts, 457,583 frames, 34 tasks, held-out instances excluded).
++dataset_dir: ${oc.env:LFF_OPENWAM_DATA,/path/to/lff_replay_dataset}
++
++# OpenWAM-Alpha-Sim-LIBERO contract: native_delta_eef10 in α slots 0:10, LFF's own min-max stats
++# (scripts/compute_lff_stats.py), rot6d kept raw, gripper +1 = open (LFF's +1 = close flipped).
++action_mode: eef
++unify_action: true
++unify_action_map: ["0-9"]
++unify_state_map: null
++normalize_mode: min-max
++normalization_stats_path: ${oc.env:LFF_OPENWAM_NORM_STATS,./checkpoints/lff_normalization_stats.npy}
++
++# α contract at 20 Hz: 33 steps -> 9 frames, 32 actions; every start offset is a window.
++num_frames: 33
++video_stride: 4
++window_stride: 1
++split: train
++
++# 384x320 L-shape: image top 256x320, wrist_image bottom-left 128x160, bottom-right black. Upright, no rotation.
++height: 384
++width: 320
+diff --git a/configs/train_lff.yaml b/configs/train_lff.yaml
+new file mode 100644
+index 0000000..1b9688d
+--- /dev/null
++++ b/configs/train_lff.yaml
+@@ -0,0 +1,54 @@
++# OpenWAM-α fine-tune on LFF Bench (same data as the π0.5 SFT), warm-started from the pretrain foundation model.
++#   export PYTHONPATH=$PWD TMPDIR=/tmp
++#   bash scripts/train.sh --config-name train_lff
++# Config only: python scripts/train.py --config-name train_lff --cfg job --resolve
++defaults:
++  - train
++  - override model: dual_system
++  - override dataloader: lff
++  - _self_
++
++model:
++  video_backbone:
++    model_path: ${oc.env:WAN22_TI2V_5B,./checkpoints/Wan2.2-TI2V-5B}
++    from_scratch: false
++  architecture:
++    # Same as the foundation checkpoint's config.yaml.
++    variant: joint_self_attn
++    action_dim: 80
++    state_dim: 80
++    use_proprioception: true
++    attention_mask_mode: mutual
++    video_attention_mask_mode: first_frame_causal
++    bridge_layers: null
++    bridge_interval: 1
++    mot_checkpoint_mixed_attn: true
++    detach_bridge: false
++    idm_video_cond_noise_prob: 0.5
++
++training:
++  debug: false
++  finetune_ckpt_path: ${oc.env:OPENWAM_ALPHA_FOUNDATION,./checkpoints/OpenWAM-Alpha-Pretrain-Foundation-Model/checkpoint_step_154000.safetensors}
++  resume_ckpt_path: null
++  # Official OpenWAM-Alpha-Sim-LIBERO recipe: lr 1e-4 cosine, warmup 0.05, AdamW (0.9, 0.95), wd 0.01, ZeRO-2, bf16.
++  learning_rate: 1e-4
++  batch_size: 8
++  gradient_accumulation_steps: 1
++  dataset_num_workers: 8
++  num_epochs: null
++  max_steps: 12000
++  mixed_precision: bf16
++  zero_stage: 2
++  use_gradient_checkpointing: true
++  offload_optimizer_device: none
++  save_steps: 2000
++  keep_last_k_ckpts: 3
++  save_full_states_for_resume: false
++
++project:
++  name: lff-openwam
++  seed: 42
++  output_dir: ${oc.env:LFF_OPENWAM_OUTPUT,./outputs/lff-openwam}
++  wandb:
++    project: lff-openwam
++    run_name: lff
+diff --git a/openwam/dataloader/lff.py b/openwam/dataloader/lff.py
+new file mode 100644
+index 0000000..1b56ad8
+--- /dev/null
++++ b/openwam/dataloader/lff.py
+@@ -0,0 +1,279 @@
++"""LFF Bench SFT reader (LeRobot v2.1, the π0.5 training set) for OpenWAM-α fine-tuning.
++
++Data: the benchmark's replay dataset in LeRobot v2.1 (the same set the pi0.5 adapter trains on). One parquet per episode
++(``state`` 8, ``actions`` 7) and two AV1 videos per episode (``image``, ``wrist_image``, 256x256, upright,
++20 fps, a keyframe every 2 frames).
++
++Source conventions (LFF / robosuite OSC, same meaning as LIBERO's raw data):
++  state   = [eef xyz, eef axis-angle, finger_qpos_left, finger_qpos_right]
++  actions = [Δxyz, Δaxis-angle (normalized OSC command), gripper -1 open / +1 close]
++
++Target: the OpenWAM-Alpha-Sim-LIBERO contract ``native_delta_eef10`` in α slots 0:10:
++  state  = [xyz, rot6d(axis-angle), clip(2*(q0-q1)/0.08 - 1, -1, 1)]    (+1 = open)
++  action = [Δxyz, rot6d(Exp(Δaxis-angle)), -g]                          (+1 = open; LFF's +1 = close is flipped)
++min-max normalized with LFF's own stats (``scripts/compute_lff_stats.py``), rot6d kept raw.
++
++Frames: ``image`` on top (256x320), ``wrist_image`` bottom-left (128x160), bottom-right black: the 384x320
++L-shape of ``assemble_multiview_layout``. Images are NOT rotated (LFF cameras are already upright; the eval
++client sends them upright).
++
++Windows follow the α contract: 33 source steps -> 9 frames (stride 4), 32 actions, proprio at the window start;
++every start offset with a full window (``window_stride`` 1) is a sample.
++"""
++
++from __future__ import annotations
++
++import json
++import logging
++import os
++from fractions import Fraction
++from pathlib import Path
++from typing import Any, ClassVar, Dict, List, Optional, Sequence, Tuple
++
++import av
++import numpy as np
++import pandas as pd
++import torch
++from PIL import Image
++from scipy.spatial.transform import Rotation
++
++from openwam.dataloader.bases import BaseDataset
++from openwam.dataloader.transforms.multiview import assemble_multiview_layout
++from openwam.dataloader.utils.eef import build_action_mask_2d, build_proprio_mask_2d
++from openwam.dataloader.utils.normalization import apply_normalization
++from openwam.dataloader.utils.unify_action import UNIFY_DIM, map_to_unify, parse_unify_spec
++
++logger = logging.getLogger(__name__)
++
++EEF10_DIM = 10
++ROT6D_DIMS = tuple(range(3, 9))
++GRIPPER_WIDTH_OPEN = 0.08
++REPRESENTATION = "native_delta_eef10"
++CAMERAS = ("image", "wrist_image")
++CAMERA_LAYOUT = ("image", "wrist_image", None)
++
++
++def rotvec_to_rot6d(rotvec: np.ndarray) -> np.ndarray:
++    """``(T, 3)`` rotation vectors -> ``(T, 6)`` first two rotation-matrix columns (col0, col1)."""
++    mats = Rotation.from_rotvec(np.asarray(rotvec, np.float64).reshape(-1, 3)).as_matrix()
++    return np.concatenate([mats[:, :, 0], mats[:, :, 1]], axis=1).astype(np.float32)
++
++
++def lff_state8_to_eef10(state: np.ndarray) -> np.ndarray:
++    s = np.asarray(state, np.float64).reshape(-1, 8)
++    grip = np.clip(2.0 * (s[:, 6] - s[:, 7]) / GRIPPER_WIDTH_OPEN - 1.0, -1.0, 1.0)
++    return np.concatenate([s[:, :3], rotvec_to_rot6d(s[:, 3:6]), grip[:, None]], axis=1).astype(np.float32)
++
++
++def lff_action7_to_eef10(action: np.ndarray) -> np.ndarray:
++    """LFF ``[Δxyz, Δaxis-angle, g (+1 close)]`` -> native delta EEF10 with +1 = open."""
++    a = np.asarray(action, np.float64).reshape(-1, 7)
++    return np.concatenate([a[:, :3], rotvec_to_rot6d(a[:, 3:6]), -a[:, 6:7]], axis=1).astype(np.float32)
++
++
++def eef10_to_lff_action7(eef10: np.ndarray) -> np.ndarray:
++    """Inverse of :func:`lff_action7_to_eef10` (rot6d is Gram-Schmidt orthonormalized first)."""
++    e = np.asarray(eef10, np.float64).reshape(-1, EEF10_DIM)
++    c0 = e[:, 3:6] / np.maximum(np.linalg.norm(e[:, 3:6], axis=1, keepdims=True), 1e-8)
++    c1 = e[:, 6:9] - (c0 * e[:, 6:9]).sum(1, keepdims=True) * c0
++    c1 = c1 / np.maximum(np.linalg.norm(c1, axis=1, keepdims=True), 1e-8)
++    c2 = np.cross(c0, c1)
++    rotvec = Rotation.from_matrix(np.stack([c0, c1, c2], axis=2)).as_rotvec()
++    return np.concatenate([e[:, :3], rotvec, -e[:, 9:10]], axis=1).astype(np.float32)
++
++
++def decode_frames(path: str, frame_ids: Sequence[int], fps: int) -> List[np.ndarray]:
++    """Decode the given frame indices (sorted, any spacing) of one video as RGB arrays.
++
++    Seeks once to the keyframe at or before the first wanted frame, then decodes forward; a frame's index is
++    ``round(pts * time_base * fps)``.
++    """
++    want = sorted(set(int(i) for i in frame_ids))
++    got: Dict[int, np.ndarray] = {}
++    with av.open(path) as c:
++        s = c.streams.video[0]
++        s.thread_type = "NONE"
++        tb = s.time_base
++        target_pts = int(Fraction(want[0], fps) / tb)
++        c.seek(target_pts, stream=s, backward=True, any_frame=False)
++        last = want[-1]
++        for frame in c.decode(s):
++            idx = int(round(float(frame.pts * tb) * fps))
++            if idx in want and idx not in got:
++                got[idx] = frame.to_ndarray(format="rgb24")
++            if idx >= last:
++                break
++    missing = [i for i in want if i not in got]
++    if missing:
++        raise IndexError(f"{path}: frames {missing[:5]} not decoded")
++    return [got[int(i)] for i in frame_ids]
++
++
++class LFFDataset(BaseDataset):
++    DATASET_NAME = "LFF-Bench-SFT"
++    ACTION_DIM = EEF10_DIM
++    STATE_DIM = EEF10_DIM
++
++    CONFIG_KEYS: ClassVar[Tuple[str, ...]] = (
++        "num_frames",
++        "video_stride",
++        "window_stride",
++        "height",
++        "width",
++        "normalize_mode",
++        "normalization_stats_path",
++        "unify_action",
++        "unify_action_map",
++        "unify_state_map",
++    )
++
++    def __init__(
++        self,
++        dataset_dir: str,
++        *,
++        split: str = "train",
++        num_frames: int = 33,
++        video_stride: int = 4,
++        window_stride: int = 1,
++        height: int = 384,
++        width: int = 320,
++        normalize_mode: Optional[str] = "min-max",
++        normalization_stats_path: Optional[str] = None,
++        unify_action: bool = True,
++        unify_action_map: Any = ("0-9",),
++        unify_state_map: Any = None,
++    ):
++        super().__init__()
++        self._dir = Path(dataset_dir)
++        self._split = str(split)
++        self._num_frames = int(num_frames)
++        self._video_stride = max(1, int(video_stride))
++        self._window_stride = max(1, int(window_stride))
++        self._height, self._width = int(height), int(width)
++        if (self._height, self._width) != (384, 320):
++            raise ValueError("L-shape multiview requires height=384, width=320.")
++        self._normalize_mode = None if normalize_mode in (None, "none", "null") else str(normalize_mode)
++
++        info = json.loads((self._dir / "meta" / "info.json").read_text())
++        if info.get("codebase_version") != "v2.1":
++            raise ValueError(f"{self._dir}: expected LeRobot v2.1, got {info.get('codebase_version')}")
++        self._fps = int(info["fps"])
++        self._data_path = info["data_path"]
++        self._video_path = info["video_path"]
++        self._chunks_size = int(info["chunks_size"])
++
++        self._unify = bool(unify_action)
++        if self._unify:
++            self._action_dst = parse_unify_spec(unify_action_map, UNIFY_DIM)
++            self._state_dst = parse_unify_spec(unify_state_map or unify_action_map, UNIFY_DIM)
++            if len(self._action_dst) != EEF10_DIM or len(self._state_dst) != EEF10_DIM:
++                raise ValueError("lff unify maps must cover exactly 10 source dims.")
++            self._out_dim = UNIFY_DIM
++        else:
++            self._action_dst = self._state_dst = None
++            self._out_dim = EEF10_DIM
++
++        stats_path = Path(normalization_stats_path) if normalization_stats_path else self._dir / "normalization_stats.npy"
++        self.normalization_stats_path = str(stats_path)
++        raw = np.load(stats_path, allow_pickle=True).item()
++        for key in ("eef", "eef_state"):
++            if raw[key].get("representation") != REPRESENTATION:
++                raise ValueError(f"{stats_path}:{key} is not {REPRESENTATION}")
++        as_arrays = lambda b: {k: (np.asarray(v, np.float32) if isinstance(v, (list, tuple, np.ndarray)) else v) for k, v in b.items()}
++        self._action_stats, self._state_stats = as_arrays(raw["eef"]), as_arrays(raw["eef_state"])
++
++        self._episodes = [json.loads(l) for l in open(self._dir / "meta" / "episodes.jsonl")]
++        self._index: List[Tuple[int, int]] = []
++        for i, ep in enumerate(self._episodes):
++            last = int(ep["length"]) - self._num_frames
++            for offset in range(0, last + 1, self._window_stride):
++                self._index.append((i, offset))
++        self._arrays: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
++        logger.info("lff(%s): %d episodes, %d windows from %s", self._split, len(self._episodes), len(self._index), self._dir)
++
++    # ------------------------------------------------------------------ io
++    def _episode_file(self, template: str, ep_idx: int, **kw) -> str:
++        return str(self._dir / template.format(episode_chunk=ep_idx // self._chunks_size, episode_index=ep_idx, **kw))
++
++    def episode_arrays(self, i: int) -> Tuple[np.ndarray, np.ndarray]:
++        """(state8, action7) over the whole episode (cached per worker; ~900 x 15 floats each)."""
++        if i not in self._arrays:
++            ep_idx = int(self._episodes[i]["episode_index"])
++            df = pd.read_parquet(self._episode_file(self._data_path, ep_idx), columns=["state", "actions", "frame_index"])
++            if not (df["frame_index"].to_numpy() == np.arange(len(df))).all():
++                raise ValueError(f"episode {ep_idx}: frame_index is not 0..T-1")
++            self._arrays[i] = (np.stack(df["state"].to_numpy()).astype(np.float32), np.stack(df["actions"].to_numpy()).astype(np.float32))
++        return self._arrays[i]
++
++    def canvases(self, i: int, frame_ids: Sequence[int]) -> List[Image.Image]:
++        ep_idx = int(self._episodes[i]["episode_index"])
++        frames = {cam: decode_frames(self._episode_file(self._video_path, ep_idx, video_key=cam), frame_ids, self._fps) for cam in CAMERAS}
++        return [
++            assemble_multiview_layout({cam: Image.fromarray(frames[cam][j]) for cam in CAMERAS}, list(CAMERA_LAYOUT), self._height, self._width)
++            for j in range(len(frame_ids))
++        ]
++
++    def _normalize(self, arr: np.ndarray, stats: dict) -> np.ndarray:
++        out = np.array(apply_normalization(arr, stats, self._normalize_mode), dtype=np.float32, copy=True)
++        out[..., list(ROT6D_DIMS)] = arr[..., list(ROT6D_DIMS)]
++        return out
++
++    # ---------------------------------------------------------------- dataset
++    def __len__(self) -> int:
++        return len(self._index)
++
++    def __getitem__(self, idx: int) -> dict:
++        i, offset = self._index[idx]
++        ep = self._episodes[i]
++        state8, action7 = self.episode_arrays(i)
++        T_action = self._num_frames - 1
++        video = self.canvases(i, list(range(offset, offset + self._num_frames, self._video_stride)))
++        action = self._normalize(lff_action7_to_eef10(action7[offset : offset + T_action]), self._action_stats)
++        proprio = self._normalize(lff_state8_to_eef10(state8[offset : offset + 1]), self._state_stats)
++        if self._unify:
++            action, action_dim_mask = map_to_unify(action, self._action_dst, UNIFY_DIM)
++            proprio, state_dim_mask = map_to_unify(proprio, self._state_dst, UNIFY_DIM)
++        else:
++            action_dim_mask = state_dim_mask = None
++        return {
++            "video": video,
++            "prompt": ep["tasks"][0],
++            "action": torch.from_numpy(np.ascontiguousarray(action, dtype=np.float32)),
++            "action_mask": torch.from_numpy(build_action_mask_2d(T_action, self._out_dim, T_action, dim_mask=action_dim_mask)),
++            "proprio": torch.from_numpy(np.ascontiguousarray(proprio, dtype=np.float32)),
++            "proprio_mask": torch.from_numpy(build_proprio_mask_2d(self._out_dim, enabled=True, dim_mask=state_dim_mask)),
++            "video_mask": torch.ones(len(video), dtype=torch.bool),
++            "episode_index": int(ep["episode_index"]),
++            "offset": int(offset),
++        }
++
++    # ------------------------------------------------------------ metadata
++    @property
++    def action_dim(self) -> int:
++        return self._out_dim
++
++    @property
++    def normalization_stats(self) -> Optional[dict]:
++        return self._action_stats
++
++    @property
++    def episodes(self) -> List[dict]:
++        return list(self._episodes)
++
++    @classmethod
++    def from_config(cls, config, split: str = "train") -> "LFFDataset":
++        from openwam.dataloader.utils import get_cfg
++
++        dataset_dir = get_cfg(config, "dataset_dir")
++        if dataset_dir is None:
++            raise ValueError("lff: missing dataset_dir")
++        kwargs: Dict[str, Any] = {"split": split}
++        for key in cls.CONFIG_KEYS:
++            v = get_cfg(config, key, None)
++            if v is None:
++                continue
++            kwargs[key] = list(v) if key in ("unify_action_map", "unify_state_map") else v
++        return cls(dataset_dir=str(dataset_dir), **kwargs)
++
++
++__all__ = ["LFFDataset", "decode_frames", "eef10_to_lff_action7", "lff_action7_to_eef10", "lff_state8_to_eef10", "rotvec_to_rot6d"]
+diff --git a/openwam/dataloader/registry.py b/openwam/dataloader/registry.py
+index 084220c..389ac4b 100644
+--- a/openwam/dataloader/registry.py
++++ b/openwam/dataloader/registry.py
+@@ -78,6 +78,7 @@ def _register_builtins():
+     from openwam.dataloader.ebench import EBenchDataset
+     from openwam.dataloader.interndata_a1 import InternDataA1Dataset
+     from openwam.dataloader.libero import LiberoDataset
++    from openwam.dataloader.lff import LFFDataset
+     from openwam.dataloader.mixture import MixtureDataset
+     from openwam.dataloader.muka_franka import MukaFrankaDataset
+     from openwam.dataloader.oxe_droid import OxeDroidDataset
+@@ -96,6 +97,7 @@ def _register_builtins():
+     register_dataset("robocoin")(MultiRobotCOINDataset)
+     register_dataset("ebench")(EBenchDataset)
+     register_dataset("libero")(LiberoDataset)
++    register_dataset("lff")(LFFDataset)
+     register_dataset("muka_franka")(MukaFrankaDataset)
+     register_dataset("oxe_droid")(OxeDroidDataset)
+     register_dataset("robocasa365")(MultiTaskRoboCasa365Dataset)
+diff --git a/scripts/compute_lff_stats.py b/scripts/compute_lff_stats.py
+new file mode 100644
+index 0000000..68ba9f8
+--- /dev/null
++++ b/scripts/compute_lff_stats.py
+@@ -0,0 +1,70 @@
++"""Normalization stats for the LFF SFT set in OpenWAM-α's ``native_delta_eef10`` representation.
++
++Same format as ``OpenWAM-Alpha-Sim-LIBERO/normalization_stats.npy``: blocks ``eef`` (action) and ``eef_state``
++(state) over every frame of the training set; rot6d dims 3:9 pinned to min -1 / max 1 / mean 0 / std 1 so
++min-max passes them through (the reader also copies them raw).
++
++  python scripts/compute_lff_stats.py <dataset_dir> <out.npy>
++"""
++
++import json
++import sys
++from pathlib import Path
++
++import numpy as np
++import pandas as pd
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++from openwam.dataloader.lff import REPRESENTATION, lff_action7_to_eef10, lff_state8_to_eef10  # noqa: E402
++
++ROT6D = list(range(3, 9))
++
++
++def block(values: np.ndarray, pool: str, semantics_key: str, semantics: str) -> dict:
++    q = np.quantile(values, [0.01, 0.10, 0.50, 0.90, 0.99], axis=0)
++    out = {
++        "min": values.min(0), "max": values.max(0), "mean": values.mean(0), "std": values.std(0),
++        "count": [int(values.shape[0])],
++        "q01": q[0], "q10": q[1], "q50": q[2], "q90": q[3], "q99": q[4],
++    }
++    out["min"][ROT6D], out["max"][ROT6D], out["mean"][ROT6D], out["std"][ROT6D] = -1.0, 1.0, 0.0, 1.0
++    out = {k: (np.asarray(v, np.float64).tolist() if k != "count" else v) for k, v in out.items()}
++    out.update({
++        "num_timesteps": int(values.shape[0]), "pool": pool,
++        "gripper_convention": "minus1_closed_plus1_open", "representation": REPRESENTATION, semantics_key: semantics,
++    })
++    return out
++
++
++def main(dataset_dir: str, out: str) -> None:
++    root = Path(dataset_dir)
++    info = json.loads((root / "meta" / "info.json").read_text())
++    eps = [json.loads(l) for l in open(root / "meta" / "episodes.jsonl")]
++    states, actions = [], []
++    for ep in eps:
++        i = int(ep["episode_index"])
++        p = root / info["data_path"].format(episode_chunk=i // int(info["chunks_size"]), episode_index=i)
++        df = pd.read_parquet(p, columns=["state", "actions"])
++        states.append(np.stack(df["state"].to_numpy()))
++        actions.append(np.stack(df["actions"].to_numpy()))
++    s8, a7 = np.concatenate(states), np.concatenate(actions)
++    print(f"{len(eps)} episodes, {len(s8)} frames")
++    print("raw finger q0 range", s8[:, 6].min(), s8[:, 6].max(), " q1 range", s8[:, 7].min(), s8[:, 7].max())
++    print("raw gripper action values", np.unique(np.round(a7[:, 6], 3))[:10])
++    a10, s10 = lff_action7_to_eef10(a7), lff_state8_to_eef10(s8)
++    stats = {
++        "eef": block(a10, "action_only", "action_semantics", "LFF OSC delta command (normalized), gripper flipped to +1 open"),
++        "eef_state": block(s10, "state_only", "state_semantics", "achieved EEF pose, gripper open-scale from finger qpos"),
++    }
++    for k, b in stats.items():
++        print(k, "min", np.round(b["min"], 4).tolist())
++        print(k, "max", np.round(b["max"], 4).tolist())
++        print(k, "q01", np.round(b["q01"], 4).tolist())
++        print(k, "q99", np.round(b["q99"], 4).tolist())
++    Path(out).parent.mkdir(parents=True, exist_ok=True)
++    np.save(out, stats, allow_pickle=True)
++    print("wrote", out)
++
++
++if __name__ == "__main__":
++    main(*sys.argv[1:3])

@@ -1,0 +1,43 @@
+# LEAF: the 40 tasks and their evaluation instances (task:seed,seed,seed), in the order of TASKS.md.
+# Pass to scripts/api_batch.py with:  --tasks $(grep -v '^#' sets/leaf40.txt)
+# Seeds are the first seeds >= 3000 at which the scripted naive policy fails and the oracle succeeds on attempt 1.
+l1_bias_place:3001,3002,3003
+l1_height_bias:3000,3001,3002
+l1_yaw_bias:3000,3001,3002
+l2_turntable_restore:3000,3001,3002
+l2_knock_restore:3000,3001,3002
+l2_restore_layout:3000,3001,3002
+l6_swap_interrupt:3000,3001,3002
+l6_sequence_resume:3000,3001,3003
+l6_count_into_box:3000,3002,3004
+lh_lid_box:3000,3001,3003
+lh_bridge:3001,3002,3004
+lh_bystander:3000,3001,3002
+lh_nudge_row:3000,3001,3003
+l3_wall_flush:3000,3001,3002
+l7_key_turn:3001,3003,3005
+l3_too_wide_push:3000,3001,3002
+l3_card_edge:3000,3001,3002
+l3_under_table_tool:3000,3001,3002
+l4_fit_container:3000,3001,3002
+lh_false_bottom_lid:3000,3001,3003
+lh_clear_cover:3000,3001,3003
+l4_nest_order:3000,3001,3004
+l7_offcenter_push:3000,3001,3002
+l5_slide_to_target:3000,3001,3003
+l5_tablecloth_pull:3000,3001,3002
+l3_card_shelf:3003,3004,3007
+l5_loaded_beam:3000,3001,3002
+l5_slippery_lift:3000,3001,3002
+lh_tray_delivery:3000,3002,3003
+lh_balance_board:3000,3001,3003
+lh_tidy_stack:3000,3002,3003
+lh_wobbly_table:3001,3002,3004
+lh_shelf_droop:3000,3001,3003
+lh_drawer_cabinet:3000,3001,3003
+lh_order_dispatch:3000,3001,3002
+lh_parts_cart:3000,3001,3002
+lh_breakfast_service:3000,3001,3002
+lh_desk_organizer:3000,3001,3002
+lh_split_calibration:3000,3001,3002
+lh_shim_relay:3000,3001,3002
