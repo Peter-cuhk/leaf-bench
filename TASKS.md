@@ -1,6 +1,6 @@
 # LEAF tasks
 
-The 40 tasks of the benchmark, in the order of Table S1 of the supplementary material. Each row gives the task id
+The 40 tasks of the benchmark, in the order of Table S1 of the paper's supplementary material. Each row gives the task id
 used by the code (`--task`), the name used in the paper, the failure cause, the hidden trap (never shown to the
 agent), the evaluation seeds, the source file, and the instruction the agent receives (verbatim; `<...>` marks
 the only part that changes between instances).

@@ -1,11 +1,176 @@
-# LEAF benchmark: task, environment and evaluation code
+<div align="center">
 
-Supplementary code for the LEAF benchmark: 40 simulated manipulation tasks in which a vision-language agent's first
-attempt is likely to fail because of a hidden cause (a calibration offset, a disturbed scene, an infeasible strategy,
-misleading geometry, hidden mass or friction), and the question is whether the agent learns from that failure.
-The Python package is called `lffbench` (learn-from-failure bench).
+<h1>LEAF: Do Agent-as-Policy Robots Notice and Fix Their Own Failures?</h1>
 
-This release contains:
+<p><b>LEAF</b> (<b>Lea</b>rning From <b>F</b>ailure Benchmark): 40 manipulation tasks built around hidden traps that blind retries cannot solve</p>
+
+<p>
+Yuxiang Xie<sup>1,2</sup>, Chenyu Zhang<sup>3</sup>, Ho-Jui Fang<sup>3</sup>, LU Enqiao<sup>1</sup>, Yu-Chiao Huang<sup>3</sup>, Xuanting Ding<sup>3</sup>,
+Jiaxin Fang<sup>2</sup>, Junqi Jing<sup>2</sup>, Pingyue Sheng<sup>2,3</sup>, Weikang Wan<sup>2,4</sup>, Yuxiang Gao<sup>2,&dagger;</sup>, Mengdi Xu<sup>3,&dagger;</sup>
+<br>
+<sup>1</sup>The Chinese University of Hong Kong, Shenzhen &nbsp; <sup>2</sup>COCOMatrix &nbsp; <sup>3</sup>Tsinghua University &nbsp; <sup>4</sup>University of California, San Diego
+<br>
+<sup>&dagger;</sup>Corresponding authors
+</p>
+
+<h3>
+<a href="https://peter-cuhk.github.io/LEAF/">Project Page</a> |
+Paper (arXiv, coming soon) |
+<a href="https://huggingface.co/datasets/PeterXie666/lff-bench/tree/v1.8">Replay Dataset</a> |
+<a href="TASKS.md">Tasks</a> |
+<a href="#-results">Results</a>
+</h3>
+
+<p>
+<a href="https://peter-cuhk.github.io/LEAF/"><img alt="Project page" src="https://img.shields.io/badge/Project-Page-4c8c4a?style=flat-square&labelColor=64748b" height="22"/></a>&nbsp;
+<a href="https://huggingface.co/datasets/PeterXie666/lff-bench/tree/v1.8"><img alt="Dataset" src="https://img.shields.io/badge/%F0%9F%A4%97%20Dataset-v1.8-475569?style=flat-square&labelColor=64748b" height="22"/></a>&nbsp;
+<img alt="Python 3.10" src="https://img.shields.io/badge/Python-3.10-475569?style=flat-square&labelColor=64748b&logo=python&logoColor=white" height="22"/>&nbsp;
+<img alt="MuJoCo 3.2" src="https://img.shields.io/badge/MuJoCo-3.2-475569?style=flat-square&labelColor=64748b" height="22"/>&nbsp;
+<a href="LICENSE"><img alt="License MIT" src="https://img.shields.io/badge/License-MIT-475569?style=flat-square&labelColor=64748b" height="22"/></a>
+</p>
+
+</div>
+
+<p align="center"><img src="assets/teaser.jpg" width="95%"></p>
+<p align="center"><em><b>LEAF at a glance.</b> (a) Robot and agent harnesses are interchangeable above one MCP interface; an agent
+attempts, fails, reflects and retries, repairing within the attempt or retrying after a reset. (b) The five causes of
+first-attempt failure, and a long-horizon task (L6). (c) First-attempt success across the five causes for six models,
+and the replay dataset.</em></p>
+
+## News
+
+- **November 2026**: Released the code (40 tasks, agent interface, Claude Code / Codex reproduction, VLA / WAM
+  evaluation and adapters) and the replay dataset v1.8.
+
+## ✨ Highlights
+
+- 🪤 **40 tasks with hidden traps.** 34 single-cause tasks span five failure causes: execution offsets (L1),
+  disturbed states (L2), infeasible strategies (L3), misjudged geometry (L4) and misjudged physics (L5). Six
+  long-horizon tasks (L6) chain several traps. Repeating the first strategy does not solve them; the cause only shows
+  up through interaction.
+- 🔌 **One MCP interface, interchangeable harnesses.** Agents act through `robot`, `shell` and `view_images` tools.
+  Claude Code and Codex run unmodified on top of it, in an isolated sandbox, with pinned CLI versions.
+- 🧪 **An evaluator that separates recovery from luck.** Each instance gets up to three attempts with retained
+  history. Outcomes split into clean success (CS), in-attempt repair (IR), cross-attempt recovery (XR) and failure
+  (F), reported as A@1 / A@3 and compared against memory-free retries.
+- 🤖 **VLA / WAM evaluation.** The same tasks through a 20 Hz end-effector action interface (openpi websocket
+  protocol), with reference adapters for π0.5, FastWAM, DM0.5-MEM and OpenWAM-α.
+- 📦 **Replay dataset.** 3,303 trajectories (1,043 successful, 2,260 failed), 6.45M control steps and 89.6 simulated
+  hours in LeRobot format, with the agents' reasoning traces.
+
+## Blind retry versus learning from failure
+
+<p align="center"><img src="assets/retry_vs_learn.jpg" width="60%"></p>
+<p align="center"><em>A retry can fix a slip. The stalled clockwise turn is a trap: the agent has to read the blockage as evidence and
+turn the key the other way. This is instance <code>l7_key_turn:3000</code> (<code>sets/examples.txt</code>); the panels are
+scripted reference executions.</em></p>
+
+<p align="center"><img src="assets/protocol.jpg" width="95%"></p>
+<p align="center"><em><b>Protocol in action.</b> An L3 rollout with GPT-6 Astra in Codex. The first attempt fails to pick up a thin
+card. After the scene is reset with history retained, the agent slides the card to a free edge, grasps the overhang and
+places it in the bin. The agent harness calls the MCP tools; the evaluator returns the attempt verdict.</em></p>
+
+## 🏆 Results
+
+All numbers are from the paper. Agents: 120 instances (40 tasks × 3), up to three attempts with retained history,
+high reasoning effort, no robot harness. VLA / WAM: fine-tuned on successful replays of two instances per single-cause
+task and tested on the 31 held-out L2–L5 instances (L1 is omitted because its offset sits in the agents' motion
+command, which direct actions bypass).
+
+**Main results.** A@1: first-attempt success. A@3: success within three attempts. L1–L5 columns are A@1 (%).
+
+| Policy | Agent harness | L1 | L2 | L3 | L4 | L5 | A@1 (%) ↑ | A@3 (%) ↑ | Tokens / run ↓ |
+|:--|:--|--:|--:|--:|--:|--:|--:|--:|--:|
+| ***Agent-as-Policy*** | | | | | | | | | |
+| **GPT-6 Astra** | Codex | 88.9 | 70.0 | 91.7 | 20.0 | 33.3 | **50.0** | **86.7** | 4.3M |
+| GPT-6.1-Sol | Codex | 88.9 | 70.0 | 83.3 | 20.0 | 25.0 | 47.5 | 75.0 | 5.0M |
+| Opus 5.5 | Claude Code | 100.0 | 66.7 | 75.0 | 20.0 | 33.3 | 47.5 | 82.5 | 4.5M |
+| Sonnet 5.5 | Claude Code | 44.4 | 36.7 | 66.7 | 13.3 | 19.4 | 26.7 | 54.2 | 6.4M |
+| DeepSeek V4.1 Flash | Codex | 33.3 | 0.0 | 25.0 | 0.0 | 5.6 | 7.5 | 24.2 | 23.3M |
+| GPT-5.6-Sol | Codex | 0.0 | 0.0 | 25.0 | 0.0 | 16.7 | 7.5 | 20.0 | 8.9M |
+| ***VLA*** | | | | | | | | | |
+| π0.5 (SFT) | – | – | 0.0 | 25.0 | 0.0 | 8.3 | 6.5 | 22.6 | – |
+| **DM0.5-MEM** (SFT) | – | – | 10.0 | 50.0 | 20.0 | 8.3 | **16.1** | 19.4 | – |
+| ***WAM*** | | | | | | | | | |
+| FastWAM (SFT) | – | – | 10.0 | 25.0 | 0.0 | 0.0 | 6.5 | 6.5 | – |
+| **OpenWAM-α** (SFT) | – | – | 0.0 | 50.0 | 20.0 | 0.0 | 9.7 | 19.4 | – |
+
+Tokens / run: input (including cached) plus output tokens, averaged over the 120 instances. VLA / WAM overall scores
+use the 31 held-out instances.
+
+**Agent outcomes** (% of 120 instances, L1–L6).
+
+| Agent | CS (%) | IR (%) | XR (%) | F (%) |
+|:--|--:|--:|--:|--:|
+| **GPT-6 Astra** | 6.7 | 43.3 | 36.7 | 13.3 |
+| GPT-6.1-Sol | 5.0 | 42.5 | 27.5 | 25.0 |
+| Opus 5.5 | 15.0 | 32.5 | 35.0 | 17.5 |
+| Sonnet 5.5 | 3.3 | 23.3 | 27.5 | 45.8 |
+| DeepSeek V4.1 Flash | 0.0 | 7.5 | 16.7 | 75.8 |
+| GPT-5.6-Sol | 0.0 | 7.5 | 12.5 | 80.0 |
+
+CS: clean success. IR: success after a repair within the attempt. XR: success on a later attempt. F: no success within
+three attempts. In the paper, the split between CS and IR was settled by reviewing the run logs (section 4.5).
+
+<details>
+<summary><b>Harness comparisons</b> (robot harnesses and agent harnesses)</summary>
+
+**Robot harnesses.** gpt-6.1-sol in Codex, high reasoning effort, 120 instances. Ports of the external harnesses
+follow the benchmark's protocol. The ports and the LEAF-Lite prompt are not part of this repository.
+
+| Robot harness | A@1 (%) | A@3 (%) | Tokens / run | Subgoal restoration (%) ↑ | False completion claims (%) ↓ |
+|:--|--:|--:|--:|--:|--:|
+| None (direct) | 47.5 | 75.0 | 5.0M | 25 | 22 |
+| RPent | 48.3 | 84.2 | 3.6M | 33 | 28 |
+| SenseNova-RoboRSI | 45.8 | 75.8 | 5.2M | 25 | 22 |
+| EmbodiedEvo | 49.2 | 79.2 | 5.3M | 50 | 28 |
+| **LEAF-Lite** (ours) | **52.5** | **90.0** | **3.5M** | **60** | **14** |
+
+**Agent harnesses.** High reasoning effort, no robot harness, 120 instances each.
+
+| Model | Agent harness | A@1 (%) | A@3 (%) | Tokens / run |
+|:--|:--|--:|--:|--:|
+| DeepSeek V4.1 Flash | Codex | 7.5 | 24.2 | 23.3M |
+| | Claude Code | 7.5 | 25.0 | 19.4M |
+| | DeepSeek Harness | 7.5 | 24.2 | 32.5M |
+| Sonnet 5.5 | Codex | 25.0 | 51.7 | 7.5M |
+| | Claude Code | 26.7 | 54.2 | 6.4M |
+| | DeepSeek Harness | 24.2 | 49.2 | 7.3M |
+
+</details>
+
+<p align="center"><img src="assets/history_curves.jpg" width="60%"></p>
+<p align="center"><em><b>History against memory-free retries.</b> Cumulative success after one, two and three attempts on
+instances with scene resets. Wide, light bars: retained history. Narrow, dark bars: a fresh agent for each retry.</em></p>
+
+## 📦 Replay dataset
+
+[huggingface.co/datasets/PeterXie666/lff-bench](https://huggingface.co/datasets/PeterXie666/lff-bench/tree/v1.8)
+(revision `v1.8`): every evaluation rollout as 20 Hz two-view images (agent view and wrist), proprioceptive state and
+end-effector actions in LeRobot format, with per-attempt outcome labels and the agents' reasoning traces. Of the
+trajectories, 2,172 come from history-retaining multi-attempt runs, 640 from memory-free retries and 491 from
+single-attempt diagnostics.
+
+| Failure category | Trajectories | Control steps (M) | Successful | Failed |
+|:--|--:|--:|--:|--:|
+| L1 Execution offset | 173 | 0.14 | 98 | 75 |
+| L2 State restoration | 543 | 1.11 | 240 | 303 |
+| L3 Infeasible strategy | 265 | 0.36 | 159 | 106 |
+| L4 Misjudged geometry | 661 | 1.19 | 140 | 521 |
+| L5 Misjudged physics | 1,341 | 2.00 | 367 | 974 |
+| L6 Chained long-horizon | 320 | 1.65 | 39 | 281 |
+| **Total** | **3,303** | **6.45** | **1,043** | **2,260** |
+
+## 🗂 Tasks
+
+<p align="center"><img src="assets/task_grid.jpg" width="95%"></p>
+<p align="center"><em>Initial scenes of the 40 tasks (robot arm hidden), in the order of <a href="TASKS.md">TASKS.md</a>.</em></p>
+
+[`TASKS.md`](TASKS.md) lists every task with its failure cause, trap, instruction, evaluation seeds and code.
+
+## What is in this repository
+
+The Python package is called `lffbench` (learn-from-failure bench). The repository contains:
 
 - the 40 tasks (`lffbench/tasks/`; list, causes, traps, instructions and evaluation seeds in [`TASKS.md`](TASKS.md));
 - the shared simulation layer on LIBERO / robosuite / MuJoCo (`lffbench/{envs,objects,bddl,skills,task_base}.py`);
@@ -20,13 +185,12 @@ This release contains:
 - the low-level evaluation interface for VLA / WAM policies (`lffbench/vla.py`, `scripts/vla_eval.py`): a policy
   server receives camera images, proprioception and the instruction and returns 20 Hz end-effector action chunks;
 - a reference driver that calls model APIs directly (`scripts/api_player.py`; OpenAI, Anthropic, Gemini, any
-  OpenAI-compatible Chat Completions endpoint).
-
+  OpenAI-compatible Chat Completions endpoint);
 - reference adapters (fine-tuning changes + policy server) for the paper's four learned policies, as patches against
-  their public upstream code: pi0.5 (openpi), FastWAM, DM0.5-MEM and OpenWAM-alpha (`policy_servers/`).
+  their public upstream code: π0.5 (openpi), FastWAM, DM0.5-MEM and OpenWAM-α (`policy_servers/`).
 
-Not included: the external robot-harness frameworks compared in the paper's harness study, the fine-tuned weights
-and replay training data of the learned policies, and the experiment-specific analysis scripts.
+Not included: the external robot-harness frameworks and the LEAF-Lite prompt from the paper's harness study, the
+fine-tuned weights of the learned policies, and the experiment-specific analysis scripts.
 
 ## Quick start: from install to A@1 / A@3
 
@@ -328,6 +492,7 @@ hidden cause stated in the instruction; texts in `lffbench/arm_specs/`).
 | `policy_servers/` | reference adapters for pi0.5, FastWAM, DM0.5-MEM and OpenWAM-alpha: patches against their public upstream code, data tools, READMEs |
 | `tests/harness_selfcheck/` | offline self-check of the Claude Code / Codex adapters against fake model APIs; writes pins |
 | `setup/` | `install.sh`, `requirements.txt` (direct dependencies), `requirements.lock.txt` (validated versions, used as constraints) |
+| `assets/` | figures used in this README |
 | `sets/` | `leaf40.txt` (the 40 tasks with their 3 evaluation seeds each), `vla_heldout.txt` / `vla_train.txt` (VLA / WAM instances), `examples.txt` (extra instances outside the evaluation set), `causes.json` |
 
 Seeds: 1000-1999 were used for development and validation; the evaluation seeds (3000+) are the first seeds at which
@@ -339,3 +504,21 @@ The code in this repository is released under the MIT license (`LICENSE`). It bu
 (MIT) and MuJoCo (Apache 2.0); LIBERO and its assets are downloaded from the upstream repository by
 `setup/install.sh` and are not redistributed here. Claude Code and Codex are installed separately under their own
 terms.
+
+## 📝 Citation
+
+If you use LEAF, please cite (the arXiv identifier will be added once the paper is posted):
+
+```bibtex
+@article{xie2026leaf,
+  title   = {{LEAF}: Do Agent-as-Policy Robots Notice and Fix Their Own Failures?},
+  author  = {Xie, Yuxiang and Zhang, Chenyu and Fang, Ho-Jui and Lu, Enqiao and Huang, Yu-Chiao and Ding, Xuanting
+             and Fang, Jiaxin and Jing, Junqi and Sheng, Pingyue and Wan, Weikang and Gao, Yuxiang and Xu, Mengdi},
+  year    = {2026}
+}
+```
+
+## 🏫 Affiliations
+
+<p align="center"><img src="assets/affiliations.png" width="70%"></p>
+
