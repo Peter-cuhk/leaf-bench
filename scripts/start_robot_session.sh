@@ -17,7 +17,11 @@ nohup python -m lffbench.agent.robot_server --task "$TASK" --seed "$SEED" --memo
 echo $! > "$LOG/server.pid"
 # wait for the scene (long-horizon scenes on a loaded machine can take > 2 min); on failure stop the server
 # so that it does not keep the port
-for i in $(seq 1 "${LFF_SERVER_WAIT_S:-600}"); do [ -f "$LOG/READY" ] && break; sleep 1; done
+for i in $(seq 1 "${LFF_SERVER_WAIT_S:-600}"); do
+  [ -f "$LOG/READY" ] && break
+  kill -0 "$(cat "$LOG/server.pid")" 2>/dev/null || break  # the server exited (e.g. its port was taken)
+  sleep 1
+done
 [ -f "$LOG/READY" ] || { echo "server failed"; tail -20 "$LOG/server.log"; kill "$(cat "$LOG/server.pid")" 2>/dev/null; exit 1; }
 echo "{\"run\": \"$RUN\", \"sandbox\": \"$SANDBOX\", \"port\": $PORT}" > "$LOG/session.json"
 echo "SANDBOX=$SANDBOX"

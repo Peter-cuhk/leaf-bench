@@ -7,3 +7,7 @@ export MUJOCO_GL=${MUJOCO_GL:-osmesa} PYOPENGL_PLATFORM=${PYOPENGL_PLATFORM:-osm
 export LIBERO_CONFIG_PATH=${LIBERO_CONFIG_PATH:-$LFF_ROOT/.libero}
 # LIBERO is used from source (its setup.py does not install an importable `libero` package)
 export PYTHONPATH=$LFF_ROOT:${LFF_EXTRA_PYTHONPATH:-$LFF_ROOT/third_party/LIBERO}
+# the Codex release of setup/install_codex.sh, unless LFF_CODEX_BIN names another binary
+if [ -z "${LFF_CODEX_BIN:-}" ] && [ -x "$LFF_ROOT/third_party/codex/0.163.0/codex" ]; then
+  export LFF_CODEX_BIN="$LFF_ROOT/third_party/codex/0.163.0/codex"
+fi

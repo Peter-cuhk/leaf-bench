@@ -14,8 +14,8 @@ and serve it to `scripts/vla_eval.py`, as a patch against the policy's public up
 Apply a patch with `git clone <upstream> && cd <repo> && git checkout <commit> && git apply <path>/lff.patch`.
 Each directory's README gives the data preparation, the fine-tuning settings of the paper's checkpoint, the serve command
 and the evaluation command. Hard-coded locations of the original setup are replaced by environment variables listed
-there. The fine-tuned weights and the replay training data are not part of this release; the adapters let you train on
-your own data and serve your own checkpoint, or serve any other policy that speaks the same protocol.
+there. The fine-tuned weights and the training subset (LeRobot v2.1) are not released. The full replay dataset is on
+[Hugging Face](https://huggingface.co/datasets/COCOMatrix/LEAF-Bench) in LeRobot v3.0 format.
 
 Evaluation of any of them (A@1 / A@3 on the 31 held-out L2-L5 instances, as in the paper's Table 1):
 

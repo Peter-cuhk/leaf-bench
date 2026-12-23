@@ -8,9 +8,9 @@ harness, launched through scripts/harness_run.py (lffbench/harnesses):
                     openai). --codex-auth chatgpt (default): the ChatGPT login of LFF_CODEX_AUTH_HOME / CODEX_HOME;
                     apikey: OPENAI_API_KEY; --codex-provider deepseek / opencode for those Responses endpoints
   ours (default)    scripts/api_player.py, the reference driver for model APIs (--provider openai|anthropic|gemini|chat)
-Native harnesses are refused at launch (status "refused") unless their preset prompt / tool list matches a pin in
-lffbench/harnesses/pins (written by tests/harness_selfcheck/selfcheck.py --write-pins; --allow-unpinned to launch
-anyway, the preflight still runs). Every run gets harness.json, contract.json, trajectory.jsonl and
+Native harnesses run any CLI version. A preflight against a local fake model API checks the tool list before every run
+and refuses (status "refused") a launch with other tools, or with a preset prompt that differs from the pin of that exact
+CLI binary and model in lffbench/harnesses/pins, if there is one (--require-pin: refuse also when there is none). Every run gets harness.json, contract.json, trajectory.jsonl and
 harness_audit.json in its log dir.
 
   start   python scripts/api_batch.py start --batch demo --harness claude_code_full --model claude-opus-5-5 \
@@ -121,7 +121,7 @@ def next_id(m):
 # each link planned only after the previous attempts all failed. Attempt 1 of the history run is the chain's first
 # attempt (--hide-k makes it identical to a fresh agent's), so the memory-free pass@k of an instance is: attempt 1 of
 # the history run, or any of its chain runs, succeeded.
-PLAN_KEYS = ("task", "seed", "provider", "agent_harness", "api_base_url", "max_budget_usd", "allow_unpinned", "jail",
+PLAN_KEYS = ("task", "seed", "provider", "agent_harness", "api_base_url", "max_budget_usd", "require_pin", "jail",
              "codex_auth", "claude_auth", "codex_catalog", "codex_provider",
              "model", "effort", "perception", "video", "style", "feedback", "phase", "arm", "max_tool_calls")
 
@@ -236,7 +236,7 @@ def cmd_start(a):
                 for c, mem, k, rep in plan:
                     m["runs"].append(dict(id=next_id(m), task=task, seed=int(seed), provider=a.provider,
                                           agent_harness=a.harness, api_base_url=a.api_base_url,
-                                          max_budget_usd=a.max_budget_usd, allow_unpinned=a.allow_unpinned,
+                                          max_budget_usd=a.max_budget_usd, require_pin=a.require_pin,
                                           jail=a.jail, codex_auth=(("apikey" if a.codex_provider in ("deepseek", "opencode") else a.codex_auth)
                                                                   if a.harness == "codex" else None),
                                           claude_auth=claude_auth,
@@ -314,8 +314,15 @@ class Runner:
         extra += f" --max-tool-calls {r['max_tool_calls']}" if (r.get("max_tool_calls") or 100) != 100 else ""
         t0 = time.time()
         try:
-            sb, log = batch_common.start_one(r["task"], r["seed"], r["mem"], r["k"], port, tag, r["perception"],
-                                             r["video"], r["style"], extra.strip(), r["feedback"])
+            for left in range(4, -1, -1):
+                try:
+                    sb, log = batch_common.start_one(r["task"], r["seed"], r["mem"], r["k"], port, tag, r["perception"],
+                                                     r["video"], r["style"], extra.strip(), r["feedback"])
+                    break
+                except RuntimeError as e:  # another batch took the port since port_free(): try the next one
+                    if not left or "Address already in use" not in str(e):
+                        raise
+                    port = self.port()
         except Exception as e:  # server did not come up
             self.update(r, status="server_failed", error=str(e)[-500:], port=port)
             with self.lock:
@@ -327,8 +334,8 @@ class Runner:
             opts += f" --api-base-url {shlex.quote(r['api_base_url'])}"
         if r.get("max_budget_usd"):
             opts += f" --max-budget-usd {r['max_budget_usd']}"
-        if r.get("allow_unpinned"):
-            opts += " --allow-unpinned"
+        if r.get("require_pin"):
+            opts += " --require-pin"
         if r.get("jail"):
             opts += " --jail"
         if r.get("codex_auth"):
@@ -583,7 +590,7 @@ def main():
                    help="required for --harness ours")
     s.add_argument("--api-base-url", default=None, help="native harnesses: model API endpoint (see harness_run.py)")
     s.add_argument("--max-budget-usd", type=float, default=None, help="claude_code*: per-run dollar cap")
-    s.add_argument("--allow-unpinned", action="store_true", help="native harnesses: launch without a pin")
+    s.add_argument("--require-pin", action="store_true", help="native harnesses: launch only with a pin")
     s.add_argument("--codex-auth", default=None, choices=["chatgpt", "apikey"],
                    help="Codex authentication: chatgpt (default; a ChatGPT subscription login) or apikey")
     s.add_argument("--claude-auth", default=None, choices=["oauth", "apikey"],

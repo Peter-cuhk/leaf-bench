@@ -34,7 +34,7 @@ nothing depends on the catalog the subscription backend serves on the day:
            model it has no entry for (its generic Codex CLI prompt, plain function tools, no code mode); per model only
            slug, input modalities and reasoning levels. Measured with 0.163 against the fake server: the request equals
            the no-catalog fallback for an unknown slug apart from message ids.
-  native   (control) codex_catalogs/native_<version>.json = `codex debug models --bundled` of that binary: the request
+  native   (control) the output of `codex debug models --bundled` of that binary, read at launch: the request
            equals the one without any catalog (GPT: code mode, its own prompt).
 Pins are per catalog (pin name codex[-chatgpt][-generic]).
 
@@ -50,6 +50,7 @@ scripted exec call), the developer (preset) messages and request parameters agai
 import base64
 import datetime
 import fcntl
+import glob
 import json
 import os
 import re
@@ -57,6 +58,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 
 from . import contract as C
@@ -126,6 +128,8 @@ EXPECTED_ALL_TOOLS = ["apply_patch", "clock__curr_time", "list_mcp_resource_temp
 # generic catalog (no code mode), measured with 0.163: our tools are plain functions in the mcp__lff namespace
 EXPECTED_TOP_GENERIC = ["list_mcp_resource_templates", "list_mcp_resources", "mcp__lff.robot", "mcp__lff.shell",
                         "mcp__lff.view_images", "read_mcp_resource", "request_user_input"]
+# Later releases put residual tools into namespaces (0.180: message_user.request_user_input): same tool, other prefix.
+RESIDUAL_GENERIC = {"list_mcp_resource_templates", "list_mcp_resources", "read_mcp_resource", "request_user_input"}
 CATALOG_DIR = os.path.join(ROOT, "lffbench", "harnesses", "codex_catalogs")
 CATALOG_FILE = "lff_model_catalog.json"  # written into the one-time CODEX_HOME before launch
 CATALOGS = ("generic", "native")
@@ -134,12 +138,22 @@ TEXT_ONLY_MODELS = {"deepseek-v4-pro": ["text"]}  # DeepSeek's Codex guide: v4-p
 DEEPSEEK_URL = "https://api.deepseek.com/"  # same guide: base_url, wire_api = "responses"
 OPENCODE_GO_URL = "https://opencode.ai/inference/go/openai/v1"  # OpenCode Go, Responses API
 MCP_TOOLS = ["robot", "shell", "view_images"]
-OK_ITEMS = ("agent_message", "reasoning", "mcp_tool_call", "error")
+OK_ITEMS = ("agent_message", "reasoning", "mcp_tool_call", "tool_call", "error")  # tool_call: see audit()
 PREFLIGHT_JS = "text(JSON.stringify(ALL_TOOLS));"
 
 
 def codex_bin():
-    return os.environ.get("LFF_CODEX_BIN") or shutil.which("codex") or "codex"
+    """The native Codex executable. An npm install puts a Node launcher on PATH; the binary it starts is in the
+    platform package next to it (nested or hoisted) and is what we run, hash and copy into the jail."""
+    b = os.environ.get("LFF_CODEX_BIN") or shutil.which("codex") or "codex"
+    real = os.path.realpath(b)
+    if real.endswith(".js"):
+        pkg = os.path.dirname(os.path.dirname(real))  # .../node_modules/@openai/codex
+        for base in (os.path.join(pkg, "node_modules", "@openai"), os.path.dirname(pkg)):
+            hits = sorted(glob.glob(os.path.join(base, "codex-linux-*", "vendor", "*-linux-*", "bin", "codex")))
+            if hits:
+                return hits[0]
+    return b
 
 
 def toml_str(s):
@@ -166,6 +180,13 @@ def _walk_tools(ts, prefix=""):
     return out
 
 
+def generic_tools_ok(names):
+    """Exactly our three tools, plus nothing but the known harmless residual ones (in any namespace)."""
+    ours = [n for n in names if n.startswith("mcp__lff")]
+    return (sorted(ours) == [n for n in EXPECTED_TOP_GENERIC if n.startswith("mcp__lff")]
+            and all(n.rsplit(".", 1)[-1] in RESIDUAL_GENERIC for n in names if n not in ours))
+
+
 def request_fingerprint(body, cwd, first_message, expected_top=None):
     problems = []
     items = body.get("input") or []
@@ -180,7 +201,7 @@ def request_fingerprint(body, cwd, first_message, expected_top=None):
             users.append(it)
     names = sorted(t["name"] for t in top)
     expected_top = EXPECTED_TOP if expected_top is None else expected_top
-    if names != expected_top:
+    if names != expected_top and not (expected_top is EXPECTED_TOP_GENERIC and generic_tools_ok(names)):
         problems.append(f"top-level tools {names} != expected {expected_top}")
     texts = [c.get("text") for u in users for c in u.get("content") or []]
     if texts != [first_message]:
@@ -203,19 +224,34 @@ def request_fingerprint(body, cwd, first_message, expected_top=None):
     return fp, problems
 
 
+def native_catalog():
+    """The model catalog built into the Codex binary (read with an empty, one-time CODEX_HOME)."""
+    with tempfile.TemporaryDirectory(prefix="lffcat_") as home:
+        out = subprocess.run([codex_bin(), "debug", "models", "--bundled"],
+                             env=dict(PATH=BASE_PATH, HOME=home, CODEX_HOME=home), capture_output=True, text=True,
+                             timeout=60)
+    try:
+        return json.loads(out.stdout)
+    except ValueError:
+        raise HarnessRefused(f"`codex debug models --bundled` gave no JSON: {out.stderr.strip()[-300:]}")
+
+
 def model_catalog(mode, version, model, modalities=None, effort=None):
-    """-> (catalog dict for model_catalog_json, source file). Refuses (fail-closed) when the version has no catalog
-    file or, for native, when the model has no entry."""
+    """-> (catalog dict for model_catalog_json, source). generic: the file of this Codex version, else the newest one
+    shipped (the entry is then the paper's configuration in another release). native: refused when the binary's own
+    catalog has no entry for the model."""
     if mode not in CATALOGS:
         raise ValueError(f"catalog must be one of {CATALOGS}, not {mode!r}")
+    if mode == "native":
+        d = native_catalog()
+        if not any(m.get("slug") == model for m in d.get("models") or []):
+            raise HarnessRefused(f"the native catalog of Codex {version} has no entry for {model}")
+        return d, "codex debug models --bundled"
     src = os.path.join(CATALOG_DIR, f"{mode}_{version}.json")
     if not os.path.exists(src):
-        raise HarnessRefused(f"no {mode} model catalog for Codex {version} ({os.path.relpath(src, ROOT)})")
+        src = max(glob.glob(os.path.join(CATALOG_DIR, f"{mode}_*.json")),
+                  key=lambda p: [int(x) for x in re.findall(r"\d+", os.path.basename(p))])
     d = json.load(open(src))
-    if mode == "native":
-        if not any(m.get("slug") == model for m in d.get("models") or []):
-            raise HarnessRefused(f"native catalog {os.path.basename(src)} has no entry for {model}")
-        return d, src
     e = dict(d["entry"], slug=model, display_name=model)
     modalities = modalities or TEXT_ONLY_MODELS.get(model)
     if modalities:
@@ -329,7 +365,7 @@ class Codex(HarnessAdapter):
         sha = C.sha256_file(path)
         self._catalog_sha[codex_home] = sha
         entry = next(m for m in cat["models"] if m.get("slug") == ep.model)
-        return path, sha, os.path.relpath(src, ROOT), entry.get("tool_mode") == "code_mode_only"
+        return path, sha, os.path.relpath(src, ROOT) if os.path.isabs(src) else src, entry.get("tool_mode") == "code_mode_only"
 
     def _install_auth(self, codex_home):
         """auth="chatgpt": copy the source login into a one-time CODEX_HOME (refused if it is due for a refresh)."""
@@ -543,9 +579,9 @@ class Codex(HarnessAdapter):
                 raise HarnessRefused("preflight: " + "; ".join(problems))
             if pin is None:
                 if not self.allow_unpinned:
-                    raise HarnessRefused(f"preflight: no pin for {self.pin_key(ep)} (run tests/harness_selfcheck "
-                                         f"with --write-pins after the self-check passes)")
-                out["pin_status"] = "unpinned (allowed)"
+                    raise HarnessRefused(f"preflight: --require-pin, but no pin for {self.pin_key(ep)} (run "
+                                         f"tests/harness_selfcheck with --write-pins after the self-check passes)")
+                out["pin_status"] = "no pin for this version / model"
             elif pin["fingerprint_sha256"] != fp_sha:
                 raise HarnessRefused(f"preflight: preset prompt / tools fingerprint {fp_sha[:12]} != pinned "
                                      f"{pin['fingerprint_sha256'][:12]} ({pin['key']})")
@@ -646,6 +682,12 @@ class Codex(HarnessAdapter):
                     residual.append(tc["function_name"])  # our server has no resources: always empty
                 else:
                     v.append(f"unexpected MCP call {tc['native_name']}")
+        # 0.180 reports every call that is not an MCP call as "tool_call". The preflight made sure that the request offers
+        # no such tool except request_user_input, so these are calls the CLI rejects (older releases do not report them).
+        rejected = sorted({str(tc["arguments"].get("tool")) for st in (tw.steps if tw else [])
+                           for tc in st["tool_calls"] if tc.get("item_type") == "tool_call"})
+        if rejected:
+            notes.append(f"calls of tools that are not offered (rejected by the CLI): {rejected}")
         if residual:
             notes.append(f"residual MCP-resource tool calls (empty, our server has no resources): {residual}")
         if h.env_observed_keys is not None and set(h.env_observed_keys) != set(spec.env):

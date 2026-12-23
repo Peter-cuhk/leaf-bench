@@ -227,10 +227,12 @@ class ClaudeCode(HarnessAdapter):
         # safeguards flag a request, the CLI otherwise answers it, and the rest of the session, with another model
         # (claude-opus-4-8) under the requested model's name; with it, a flagged request ends as a refusal
         # (system event model_refusal_no_fallback) and the run stays on the model under test
+        # ENABLE_TOOL_SEARCH: 2.1.336 otherwise adds a tool "DeferredToolPlaceholder" to the request; no effect on the
+        # requests of 2.1.267 and 2.1.299
         e = dict(PATH=BASE_PATH, HOME=state["home"], CLAUDE_CONFIG_DIR=state["config"], TMPDIR=state["tmp"],
                  LANG="C.UTF-8", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", DISABLE_AUTOUPDATER="1",
                  DISABLE_TELEMETRY="1", DISABLE_ERROR_REPORTING="1", MCP_TIMEOUT="60000", MCP_TOOL_TIMEOUT="900000",
-                 CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK="1")
+                 CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK="1", ENABLE_TOOL_SEARCH="false")
         e.update(self.proxy)
         e.update(self.api_env)
         return e
@@ -323,9 +325,9 @@ class ClaudeCode(HarnessAdapter):
                 raise HarnessRefused("preflight: " + "; ".join(problems))
             if pin is None:
                 if not self.allow_unpinned:
-                    raise HarnessRefused(f"preflight: no pin for {self.pin_key(ep)} (run tests/harness_selfcheck "
-                                         f"with --write-pins after the self-check passes)")
-                out["pin_status"] = "unpinned (allowed)"
+                    raise HarnessRefused(f"preflight: --require-pin, but no pin for {self.pin_key(ep)} (run "
+                                         f"tests/harness_selfcheck with --write-pins after the self-check passes)")
+                out["pin_status"] = "no pin for this version / model"
             elif pin["fingerprint_sha256"] != fp_sha:
                 raise HarnessRefused(f"preflight: preset prompt / tools fingerprint {fp_sha[:12]} != pinned "
                                      f"{pin['fingerprint_sha256'][:12]} ({pin['key']})")

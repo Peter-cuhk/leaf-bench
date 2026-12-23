@@ -1,4 +1,4 @@
-"""Per-instance outcomes of api_batch.py --memfree followup batches, in the paper's terms:
+"""Per-instance outcomes of api_batch.py batches, in the paper's terms (the history gain needs --memfree followup):
 
   CS  attempt 1 succeeded with no error event in it        IR  attempt 1 succeeded after an error event (repaired
   XR  attempt 1 failed, a later attempt succeeded              within the attempt)
@@ -62,7 +62,7 @@ def error_event(o):
 def instance_rows(m, batch=None):
     rows = []
     for r in m["runs"]:
-        if not (r["cond"] == "harness" and r.get("followup")) or r["status"] != "done":
+        if r["cond"] != "harness" or r["status"] != "done":
             continue
         att = attempts(r.get("log"))
         if not att:
@@ -76,7 +76,7 @@ def instance_rows(m, batch=None):
         within = api_batch.episode_protocol(r.get("log")) == "within"
         chain = sorted((x for x in m["runs"] if x.get("chain") == r["id"]), key=lambda x: x["rep"])
         mf = None
-        if not within:
+        if not within and r.get("followup"):  # batches without --memfree followup have no memory-free chain
             mf = hist[0] + "".join("S" if any(api_batch.attempt_results(x.get("log"))) else
                                    ("F" if x["status"] == "done" else "?") for x in chain)
         failed = [(a, reason) for a, s, _, reason in att if not s]

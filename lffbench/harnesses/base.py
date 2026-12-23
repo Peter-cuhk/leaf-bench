@@ -263,12 +263,14 @@ class HarnessAdapter:
         h.proc = subprocess.Popen(argv, env=spec.env, cwd=spec.cwd, stdin=subprocess.DEVNULL, stdout=out,
                                   stderr=err, start_new_session=True)
         h.pid = h.proc.pid
-        for _ in range(20):  # the exec has happened once /proc/<pid>/environ differs from ours
+        for _ in range(500):  # the exec has happened once /proc/<pid>/environ differs from ours
             keys = env_keys_of(h.pid)
             if keys is not None and set(keys) == set(spec.env):
                 break
-            time.sleep(0.05)
-        h.env_observed_keys = env_keys_of(h.pid)
+            time.sleep(0.002)  # Codex 0.180 makes its environ unreadable soon after the start
+        else:
+            keys = env_keys_of(h.pid)
+        h.env_observed_keys = keys
         return h
 
     def resume_argv(self, h, message):

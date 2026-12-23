@@ -423,9 +423,9 @@ def check_native(name, rep, servers, scratch, canaries, outer_env, ref_info):
 
     # 2 tool list
     if A == "codex" and not codex_code_mode():
-        from lffbench.harnesses.codex import EXPECTED_TOP_GENERIC
+        from lffbench.harnesses.codex import generic_tools_ok
         pre = hj.get("preflight") or {}
-        ok = not pre.get("problems") and pre.get("top_tools") == EXPECTED_TOP_GENERIC and pre.get("code_mode") is False
+        ok = not pre.get("problems") and generic_tools_ok(pre.get("top_tools") or []) and pre.get("code_mode") is False
         rep.add(A, 2, "tool list = our 3 MCP functions + declared residual set (generic catalog, no code mode)", ok,
                 f"top={pre.get('top_tools')} code_mode={pre.get('code_mode')} catalog={pre.get('catalog')}")
     elif A == "codex":
@@ -581,8 +581,9 @@ def check_native(name, rep, servers, scratch, canaries, outer_env, ref_info):
     host_only += sorted(f"{k}<-host" for k in added if len(os.environ.get(k, "")) > 1
                         and msha.get(k) == hashlib.sha256(os.environ[k].encode()).hexdigest()[:8])
     rep.add(A, 10, "process env = whitelist exactly; MCP server env has no host-only variables",
-            obs is not None and set(obs) == set(wl) and not host_only,
-            f"whitelist={wl} observed_equal={obs is not None and set(obs) == set(wl)} canary values in MCP env="
+            False if host_only else (None if obs is None else set(obs) == set(wl)),
+            f"whitelist={wl} observed_equal="
+            f"{set(obs) == set(wl) if obs is not None else 'n/a (/proc/<pid>/environ not readable)'} canary values in MCP env="
             f"{host_only}; added by the harness for its MCP child: {added}")
 
     # 11 opaque path

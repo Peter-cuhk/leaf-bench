@@ -232,10 +232,10 @@ def _run(a, adapter_kw, provider, ep, csha, mg_box):
                 api_env["ANTHROPIC_BASE_URL"] = url
         adapter_kw = dict(timeout_s=a.timeout)
         if a.harness.startswith("claude_code"):
-            adapter_kw.update(api_env=api_env, max_budget_usd=a.max_budget_usd, allow_unpinned=a.allow_unpinned,
+            adapter_kw.update(api_env=api_env, max_budget_usd=a.max_budget_usd, allow_unpinned=not a.require_pin,
                               auth=claude_auth)
         elif a.harness == "codex":
-            adapter_kw.update(api_env=api_env, base_url=url, allow_unpinned=a.allow_unpinned, auth=a.codex_auth,
+            adapter_kw.update(api_env=api_env, base_url=url, allow_unpinned=not a.require_pin, auth=a.codex_auth,
                               catalog=a.codex_catalog)
         if getattr(a, "jail", False):
             if a.harness == "ours":
@@ -352,8 +352,8 @@ def parser():
                          "one (control); see lffbench/harnesses/codex.py")
     ap.add_argument("--max-budget-usd", type=float, default=None, help="claude_code*: --max-budget-usd")
     ap.add_argument("--timeout", type=float, default=10800)
-    ap.add_argument("--allow-unpinned", action="store_true",
-                    help="launch even if no pin exists for this version / model / effort (the preflight still runs)")
+    ap.add_argument("--require-pin", action="store_true",
+                    help="refuse to launch when no pin exists for this version / model / effort (exact reproduction)")
     ap.add_argument("--keep-run-dir", action="store_true", help="do not delete the one-time dirs (debugging)")
     ap.add_argument("--no-gateway", action="store_true",
                     help="native harnesses: run the tools inside each MCP server process instead of the episode's "

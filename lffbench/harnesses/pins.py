@@ -3,7 +3,8 @@
 A pin says: "harness <name> at version <v> (binary sha256 <b>) with model <m> and effort <e> sends exactly this preset
 prompt and tool list" (the normalised fingerprint of the first request, see claude_code.request_fingerprint /
 codex.request_fingerprint). Pins are written only by tests/harness_selfcheck/selfcheck.py --write-pins after every
-offline check passed for that adapter; a launch without a matching pin is refused.
+offline check passed for that adapter. A launch that differs from its pin is refused; a version or model without a pin
+launches, and the run records that, unless --require-pin is given.
 
 Only hashes and sizes are stored here (the repo is public); the full fingerprint of each launch is in the run's
 harness_preflight.json.
