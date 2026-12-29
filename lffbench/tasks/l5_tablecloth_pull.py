@@ -109,6 +109,8 @@ class ClothSkills(Skills):
         self._ends = self._board_ends()
         self._bstep = 0.0  # board motion in the previous control step
         self._seg = None
+        self._hold_target = None
+        self._last_grip = self.grip
         self.segments = []  # one entry per move_to / set_gripper command
 
     def _board_ends(self):
@@ -133,23 +135,53 @@ class ClothSkills(Skills):
             if touch or speed_up:
                 s["driven"] += step
 
-    def _segment(self, kind, fn, *args, **kwargs):
-        c0, b0 = envs.obj_pos(self.env, CUBE), envs.obj_pos(self.env, BOARD)
+    def _begin_segment(self, kind):
+        self._start = envs.obj_pos(self.env, CUBE), envs.obj_pos(self.env, BOARD)
         self._seg = dict(kind=kind, step0=self.n_steps, path=0.0, driven=0.0, touch=0)
-        try:
-            rep = fn(*args, **kwargs)
-        finally:
-            s, self._seg = self._seg, None
+
+    def finish_policy_motion(self):
+        if self._seg is None:
+            return
+        c0, b0 = self._start
+        s, self._seg = self._seg, None
         c1, b1 = envs.obj_pos(self.env, CUBE), envs.obj_pos(self.env, BOARD)
         s.update(steps=self.n_steps - s["step0"], board_dxy=(b1 - b0)[:2].round(4).tolist(),
                  cube_dxy=(c1 - c0)[:2].round(4).tolist(), cube_from_start=(c0 - self.cube0)[:2].round(4).tolist())
         self.segments.append(s)
-        return rep
+
+    def _segment(self, kind, fn, *args, **kwargs):
+        self._begin_segment(kind)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            self.finish_policy_motion()
+
+    def policy_step(self, dpos, drot, grip):
+        # Use continuous bouts of board motion, independent of policy chunk size.
+        # A gripper change at a fixed OSC target is a grasp/release, not a pull.
+        target = self.eef_pos() + dpos
+        if grip != self._last_grip:
+            self.finish_policy_motion()
+            self._hold_target = target if np.linalg.norm(dpos) < ACC_EPS else None
+        self._last_grip = grip
+        hold = self._hold_target
+        if hold is not None and np.linalg.norm(target - hold) > ACC_EPS:
+            self.finish_policy_motion()
+            self._hold_target = None
+        if self._seg is None:
+            self._begin_segment("grip" if self._hold_target is not None else "move")
+            self._quiet = 0
+        self._act(dpos, drot, grip)
+        self._quiet = self._quiet + 1 if self._bstep < ACC_EPS else 0
+        if self._quiet >= 3 and self._seg["path"] >= ACC_EPS:
+            self.finish_policy_motion()
 
     def move_to(self, target, *args, **kwargs):
         return self._segment("move", super().move_to, target, *args, **kwargs)
 
     def set_gripper(self, close, steps=15):
+        if steps == 0:  # policy hook, not a new motion
+            return super().set_gripper(close, steps)
         return self._segment("close" if close else "open", super().set_gripper, close, steps)
 
     def pull_check(self):
