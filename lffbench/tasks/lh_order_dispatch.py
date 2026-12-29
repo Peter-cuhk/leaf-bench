@@ -37,17 +37,14 @@ class DispatchSkills(PushSkills):
         return self.eef_pos()-self.bias
     def move_to(self,target,*args,**kwargs):
         self.n_commands+=1
-        if self.n_commands>self.task.agent_max_steps:raise RuntimeError("dispatch command budget exceeded")
         rep=super().move_to(np.asarray(target)-self.correction,*args,**kwargs)
         rep['pos']=np.round(self.reported_eef_pos(),4).tolist()
         return rep
     def _act(self,dpos,drot,grip):
         super()._act(dpos,drot,grip)
         self.task.monitor_step()
-        if self.n_steps*.05>=3*self.task.agent_max_steps:raise RuntimeError('dispatch simulation budget exceeded')
     def set_gripper(self,close,steps=15):
         self.n_commands+=1
-        if self.n_commands>self.task.agent_max_steps:raise RuntimeError("dispatch command budget exceeded")
         ctx=self.task.close_context() if close and self.grip<0 else None
         rep=super().set_gripper(close,steps)
         if ctx is not None:
@@ -208,6 +205,7 @@ class OrderDispatch(CardEdge,OffcenterPush):
         else:OffcenterPush.execute(self,inst,dict(c=params.get('c',0.)))
         p=self.sk.eef_pos();self.sk.move_to([p[0],p[1],envs.TABLE_Z+.23]);self.sk.set_gripper(False,8)
     def outcome(self,inst):
+        # The evaluator limits actions. Settling is part of scoring.
         self.sk.hold(30)
         p=envs.obj_pos(self.env,'box_1');yaw=_yaw(envs.obj_quat(self.env,'box_1'));fit=box_fit(p[:2],yaw,self.target_xy(inst))
         cargo={o:self.in_cargo(o) for o in CARGO}

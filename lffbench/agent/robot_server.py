@@ -32,6 +32,7 @@ import numpy as np
 
 from .. import tasks as task_pkg
 from ..task_base import TASKS
+from ..skills import DT, MotionBudgetReached
 from . import camera as C
 from .context import PromptBuilder
 from .tools import ACTION_TOOLS, WS_HI, WS_LO, ToolExecutor, _json_default
@@ -514,8 +515,8 @@ def _sim_budget(self):
 
 
 def _budget_left(self):
-    used = (self.task.sk.n_steps - self.sim0) * 0.05
-    return dict(commands=max(self.a.max_steps - self.n_actions, 0), sim_seconds=round(max(self.sim_budget() - used, 0.0), 1))
+    steps_left = round(self.sim_budget() / DT) - (self.task.sk.n_steps - self.sim0)
+    return dict(commands=max(self.a.max_steps - self.n_actions, 0), sim_seconds=round(max(steps_left, 0) * DT, 2))
 
 
 def _state_v2(self):
@@ -593,17 +594,25 @@ def _handle_v2(self, cmd, args):
     if self.video is not None:
         argtxt = " ".join(f"{k}={v}" for k, v in args.items())
         self.video.lines[0] = f"attempt {self.attempt}/{self.k}   command #{self.n_actions}: {cmd} {argtxt}"
-    left = self._budget_left()["sim_seconds"]
     raw = {}
-    if moving:
-        mv = dict(x=float(tgt_w[0]), y=float(tgt_w[1]), z=float(tgt_w[2]), yaw=yaw)
-        if speed is not None:
-            mv["speed"] = speed
-        res = self.ex.call("move_to", mv)
-        raw.update(res.report)
-    if grip is not None:
-        res = self.ex.call("open_gripper" if grip == "open" else "close_gripper", {})
-        raw.update(res.report)
+    sk = self.task.sk
+    # A single slow move can span hundreds of control steps. Limit the
+    # command itself, leaving outcome() free to perform its settling steps.
+    sk.step_limit = self.sim0 + round(self.sim_budget() / DT)
+    try:
+        if moving:
+            mv = dict(x=float(tgt_w[0]), y=float(tgt_w[1]), z=float(tgt_w[2]), yaw=yaw)
+            if speed is not None:
+                mv["speed"] = speed
+            res = self.ex.call("move_to", mv)
+            raw.update(res.report)
+        if grip is not None and sk.n_steps < sk.step_limit:
+            res = self.ex.call("open_gripper" if grip == "open" else "close_gripper", {})
+            raw.update(res.report)
+    except MotionBudgetReached:
+        raw["motion_truncated"] = True
+    finally:
+        sk.step_limit = None
     rep = dict(ok=bool(raw.get("ok", True)))
     if raw.get("error"):
         rep["error"] = raw["error"]
@@ -620,7 +629,7 @@ def _handle_v2(self, cmd, args):
     rep.update(self._la_files())
     self.log(dict(ev="call", attempt=self.attempt, step=self.step, cmd=cmd, args=args, report=rep, raw=raw))
     self._snap_regressions()
-    if rep["budget_left"]["sim_seconds"] <= 0 and left > 0:
+    if rep["budget_left"]["sim_seconds"] <= 0:
         fin = self._done("motion budget used up (automatic)")
         fin["note"] = f"The {self.sim_budget():.0f} s motion budget for this attempt was used up."
         rep["attempt_ended"] = fin

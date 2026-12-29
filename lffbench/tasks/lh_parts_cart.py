@@ -228,6 +228,8 @@ class PartsCart(UnderTableTool):
         return dict(front=seen_geometry,careful=seen_loading,repair=bool(history),c=self.bracket(pushes))
 
     def outcome(self,inst):
+        # Check the motion budget before the evaluator settles the scene.
+        budget_ok = self.sk.n_steps * .05 <= self.agent_max_steps * 3
         self.sk.hold(30)
         fit=self.sk.fit();cargo=[self.cargo_ok(i) for i in range(2)]
         ev=list(self.loadmon['events'])
@@ -239,7 +241,6 @@ class PartsCart(UnderTableTool):
         for o in ('cube_1','blue_1',BOX,'stick_1'):items.update(envs.obj_geom_ids(self.env,o))
         touching=any((c.geom1 in robot and c.geom2 in items) or (c.geom2 in robot and c.geom1 in items)
                      for c in self.env.sim.data.contact[:self.env.sim.data.ncon])
-        budget_ok=bool(self.sk.robot_commands<=self.agent_max_steps and self.sk.n_steps*.05<=self.agent_max_steps*3)
         open_push = self.sk.pushed_open_since(self.loadmon['load_step'])
         success=bool(not open_push and not self.under_table() and all(cargo) and fit['inside'] and loaded
                      and not self.loadmon['departed_unloaded'] and static and not touching and budget_ok and self.sk.grip<0
