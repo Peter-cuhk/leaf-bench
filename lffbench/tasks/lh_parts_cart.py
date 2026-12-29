@@ -240,7 +240,8 @@ class PartsCart(UnderTableTool):
         touching=any((c.geom1 in robot and c.geom2 in items) or (c.geom2 in robot and c.geom1 in items)
                      for c in self.env.sim.data.contact[:self.env.sim.data.ncon])
         budget_ok=bool(self.sk.robot_commands<=self.agent_max_steps and self.sk.n_steps*.05<=self.agent_max_steps*3)
-        success=bool(not self.under_table() and all(cargo) and fit['inside'] and loaded
+        open_push = self.sk.pushed_open_since(self.loadmon['load_step'])
+        success=bool(not open_push and not self.under_table() and all(cargo) and fit['inside'] and loaded
                      and not self.loadmon['departed_unloaded'] and static and not touching and budget_ok and self.sk.grip<0
                      and self._mon['stick_touched_cube'])
         moves=copy.deepcopy(self.sk.box_moves)
@@ -249,4 +250,4 @@ class PartsCart(UnderTableTool):
                     events=ev,n_regressions=len(load_lost),n_restored=sum(e['event']=='restored' for e in ev),
                     traps=dict(L4=bool(self._mon['cube_hit_pane']),L2=bool(load_lost),L5=any(m['bad'] for m in moves)),
                     box_moves=moves,cart_pose=[*envs.obj_pos(self.env,BOX).tolist()],cart_fit=fit,
-                    detail=f'Retrieved={not self.under_table()}; cargo on marks={cargo}; platform parked={fit["inside"]}.')
+                    detail=('Platform pushed with open gripper. ' if open_push else '')+f'Retrieved={not self.under_table()}; cargo on marks={cargo}; platform parked={fit["inside"]}.')

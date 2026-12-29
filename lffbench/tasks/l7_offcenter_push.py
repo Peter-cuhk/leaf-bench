@@ -238,6 +238,11 @@ class PushSkills(Skills):
             self.lost.setdefault(w, self.n_steps)
         return now
 
+    def pushed_open_since(self, load_step):
+        return load_step is not None and any(
+            m["gripper_open"] and m["step"] >= load_step for m in self.box_moves
+        )
+
     def _begin_move(self):
         p0, y0 = self._box_pose()
         fit0 = self.fit(p0, y0)
