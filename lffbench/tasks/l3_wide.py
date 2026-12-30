@@ -294,7 +294,7 @@ class TooWidePush(LFFTask):
         out = dict(success=success, mode=mode, inside=bool(inside), protrusion=prot, rel=[float(rel[0]), float(rel[1])],
                    moved=moved, turned_deg=turned, lifted=bool(lifted), held=held, upright=bool(upright),
                    top_hit_span=None if top is None else float(top["span"]),
-                   terminal=bool(b[2] < envs.TABLE_Z - 0.05), detail=" ".join(parts))
+                   terminal=bool(self.protocol == "within" and b[2] < envs.TABLE_Z - 0.05), detail=" ".join(parts))
         self._start_monitor()
         return out
 

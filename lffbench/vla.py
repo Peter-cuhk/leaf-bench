@@ -76,6 +76,7 @@ class PolicyActuator:
     def __init__(self, task):
         self.task = task
         self.sk = task.sk
+        self.apply = getattr(self.sk, "policy_step", self.sk._act)
         self.close = self.sk.grip > 0
         self.wait = 0
 
@@ -97,12 +98,19 @@ class PolicyActuator:
         elif close != self.close:
             self.close, self.wait = close, GRIP_SETTLE
             sk.grip = 1.0 if close else -1.0
-        sk._act(a[:3] * sk.pos_scale, a[3:6] * ROT_SCALE, sk.grip)
+        self.apply(a[:3] * sk.pos_scale, a[3:6] * ROT_SCALE, sk.grip)
         self._sync_yaw()
         if self.wait:
             self.wait -= 1
             if not self.wait:
                 sk.set_gripper(self.close, steps=0)
+
+
+def _judge(task, inst):
+    finish = getattr(task.sk, "finish_policy_motion", None)
+    if finish:
+        finish()
+    return task.outcome(inst)
 
 
 def probe_success(task, inst, timeout=120.0):
@@ -114,7 +122,7 @@ def probe_success(task, inst, timeout=120.0):
         code = 1
         try:
             os.close(r)
-            os.write(w, b"1" if task.outcome(inst)["success"] else b"0")
+            os.write(w, b"1" if _judge(task, inst)["success"] else b"0")
             code = 0
         finally:
             os._exit(code)
@@ -286,7 +294,7 @@ def run_session(task, inst, policy, k=3, max_steps=None, on_attempt=None, **kw):
         t0 = time.time()
         rec = run_attempt(task, inst, policy, max_steps, **kw)
         n0 = task.sk.n_steps
-        out = task.outcome(inst)
+        out = _judge(task, inst)
         rec.update(attempt=attempt, success=bool(out["success"]), failure=out.get("failure"), detail=out.get("detail"),
                    terminal=bool(out.get("terminal")), judge_steps=int(task.sk.n_steps - n0),
                    wall_s=round(time.time() - t0, 2))

@@ -27,6 +27,10 @@ def _rot_err(R_target, R_cur):
     return T.quat2axisangle(q)
 
 
+class MotionBudgetReached(Exception):
+    """The next control step would exceed the current attempt's allowance."""
+
+
 class Skills:
     def __init__(self, env, bias=None, recorder=None):
         self.env = env
@@ -38,6 +42,7 @@ class Skills:
         self.recorder = recorder  # callable(env) invoked every `record_every` control steps
         self.record_every = 4
         self.n_steps = 0
+        self.step_limit = None
         self.log = []
 
     # ------------------------------------------------------------------ state
@@ -58,6 +63,8 @@ class Skills:
 
     # ------------------------------------------------------------------ low level
     def _act(self, dpos, drot, grip):
+        if self.step_limit is not None and self.n_steps >= self.step_limit:
+            raise MotionBudgetReached
         a = np.zeros(7)
         a[:3] = np.clip(dpos / self.pos_scale, -1, 1)
         a[3:6] = np.clip(drot / ROT_SCALE, -1, 1)

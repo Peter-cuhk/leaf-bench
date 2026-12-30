@@ -238,17 +238,21 @@ class PushSkills(Skills):
             self.lost.setdefault(w, self.n_steps)
         return now
 
-    def move_to(self, target, *args, **kwargs):
+    def pushed_open_since(self, load_step):
+        return load_step is not None and any(
+            m["gripper_open"] and m["step"] >= load_step for m in self.box_moves
+        )
+
+    def _begin_move(self):
         p0, y0 = self._box_pose()
         fit0 = self.fit(p0, y0)
         bad0 = fit0 is not None and (fit0["bad"] or envs.obj_upright_cos(self.env, BOX) < 0.5)
-        self._mv = dict(p0=p0, yaw0=y0, touch=None)
-        width0 = self.gripper_width()
+        self._mv = dict(p0=p0, yaw0=y0, touch=None, bad=bad0, width=self.gripper_width())
         self.n_moves += 1
-        try:
-            rep = super().move_to(target, *args, **kwargs)
-        finally:
-            mv, self._mv = self._mv, None
+
+    def _end_move(self):
+        mv, self._mv = self._mv, None
+        p0, y0, bad0, width0 = mv["p0"], mv["yaw0"], mv["bad"], mv["width"]
         p1, y1 = self._box_pose()
         dturn = _wrap_pi(y1 - y0)
         if np.linalg.norm(p1[:2] - p0[:2]) > MOVE_TOL or abs(dturn) > TURN_TOL:
@@ -270,7 +274,33 @@ class PushSkills(Skills):
                            new_trap=bool(bad and not bad0))
             self.box_moves.append(rec)
         self.check_lost()
-        return rep
+
+    def move_to(self, target, *args, **kwargs):
+        self._begin_move()
+        try:
+            return super().move_to(target, *args, **kwargs)
+        finally:
+            self._end_move()
+
+    def policy_step(self, dpos, drot, grip):
+        # A direct policy has no move_to boundaries. Keep one push across
+        # replans, ending it when the box stops or the finger aperture changes.
+        if self._mv is not None and (self.gripper_width() > OPEN_W) != (self._mv["width"] > OPEN_W):
+            self._end_move()
+        if self._mv is None:
+            self._begin_move()
+            self._quiet = 0
+        p, yaw = self._box_pose()
+        self._act(dpos, drot, grip)
+        q, angle = self._box_pose()
+        still = np.linalg.norm(q[:2] - p[:2]) < 0.0002 and abs(_wrap_pi(angle - yaw)) < np.radians(0.1)
+        self._quiet = self._quiet + 1 if still else 0
+        if self._quiet >= 3 and self._mv["touch"] is not None:
+            self._end_move()
+
+    def finish_policy_motion(self):
+        if self._mv is not None:
+            self._end_move()
 
 
 @register_task

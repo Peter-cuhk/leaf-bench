@@ -428,7 +428,7 @@ class WallFlush(LFFTask):
                 parts.append("The box is no longer lying flat.")
         out = dict(success=success, mode=mode, plate_dist=dxy, box_xy=[float(b[0]), float(b[1])], lifted=bool(lifted),
                    pushed_y=moved_y, alongside_wall=self.alongside_wall(), wall_left=wall_left,
-                   terminal=bool(b[2] < envs.TABLE_Z - 0.05), detail=" ".join(parts))
+                   terminal=bool(self.protocol == "within" and b[2] < envs.TABLE_Z - 0.05), detail=" ".join(parts))
         self._start_monitor()  # next segment (within protocol) starts here
         return out
 

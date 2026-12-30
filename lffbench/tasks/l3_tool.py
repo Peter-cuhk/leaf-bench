@@ -356,7 +356,7 @@ class UnderTableTool(LFFTask):
                          f": it is {100 * abs(brel[0]):.1f} cm {'forward' if brel[0] > 0 else 'backward'} and "
                          f"{100 * abs(brel[1]):.1f} cm {'left' if brel[1] > 0 else 'right'} of the bin's centre.")
         out = dict(success=success, mode=mode, moved=moved, under=under, cube_rel_bin=[float(brel[0]), float(brel[1])],
-                   stick_used=bool(mon.get("stick_held")), terminal=bool(p[2] < envs.TABLE_Z - 0.05),
+                   stick_used=bool(mon.get("stick_held")), terminal=bool(self.protocol == "within" and p[2] < envs.TABLE_Z - 0.05),
                    cube_hit_pane=bool(mon.get("cube_hit_pane")), stick_hit_pane=bool(mon.get("stick_hit_pane")),
                    robot_hit_pane=bool(mon.get("robot_hit_pane")), detail=" ".join(parts))
         self._start_monitor()

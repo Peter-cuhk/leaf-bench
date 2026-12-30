@@ -230,6 +230,8 @@ class SlideSkills(Skills):
 
     def set_gripper(self, close, steps=15):
         rep = super().set_gripper(close, steps)
+        if steps == 0:  # direct policy hook: do not inject unrequested hold actions
+            return rep
         n = self.wait_cube_rest()
         if n:
             rep["waited_s"] = round(n * DT, 2)
